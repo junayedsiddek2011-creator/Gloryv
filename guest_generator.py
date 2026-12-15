@@ -1,140 +1,111 @@
 # -*- coding: utf-8 -*-
 # ==============================================================================
-#  TOM_ BR RANK GLORY — Guest Generator (Ultra-Fast Parallel + MXL Core)
-#  Drop-in replacement for guest_generator.py
-#  Public API:
-#      - AccountGenerator.generate_batch(...)
-#      - build_login_and_data_payloads(...)
+#  JUNU GEN — NAYEM ENGINE EDITION (web-compatible drop-in)
+#  Engine: proxy-race OAuth + node activation + auto bio  (unchanged NAYEM core)
+#  Web contract (IDENTICAL to previous build):
+#      AccountGenerator.generate_batch(count, region, prefix, active_mode, callback)
+#      build_login_and_data_payloads(access_token, open_id, platform, version,
+#                                   lang_code, region, client_ip, device_id)
+#      register_one / get_login_data / choose_region_bind / major_register /
+#      major_login / get_session / get_major_base / make_login_headers
+#      typedef_* / FIELD_22 / _gd / _extract_*
+#  Nickname default: junu¹²³⁴   (prefix= override works, frames optional)
+#  CLI: python gen.py diag BD | python gen.py gen 5 BD [prefix] | python gen.py
 # ==============================================================================
 
-import os
-import sys
-import json
-import time
-import random
-import string
+import collections
+import concurrent.futures
 import hashlib
 import hmac
-import uuid
+import json
+import os
+import random
 import re
+import shutil
+import socket
+import string
+import sys
 import threading
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timezone
+import time
+import unicodedata
+import uuid
+import warnings
+import zlib
+from datetime import datetime
+from urllib.parse import urlencode
 
 import requests
 import urllib3
 from requests.adapters import HTTPAdapter
-from Crypto.Cipher import AES
-from Crypto.Util.Padding import pad
+from urllib3.util.retry import Retry
 
 try:
-    import blackboxprotobuf
+    from Crypto.Cipher import AES
+    from Crypto.Util.Padding import pad
+    _HAS_PYCRYPTO = True
 except ImportError:
+    _HAS_PYCRYPTO = False
+
+try:
+    import socks
+    _HAS_SOCKS = True
+except ImportError:
+    _HAS_SOCKS = False
+
+if sys.platform == "win32":
     try:
-        os.system("pip install blackboxprotobuf -q")
-        import blackboxprotobuf
+        sys.stdout.reconfigure(encoding="utf-8")
+        sys.stderr.reconfigure(encoding="utf-8")
     except Exception:
-        blackboxprotobuf = None
+        pass
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+warnings.filterwarnings("ignore")
 
+# ==================== RUNTIME PROTOCOL & NODE CONFIG ====================
+OAUTH_HOST = "100067.connect.garena.com"
+LOGIN_HOST = "loginbp.ppmainecoonghj.com"
+VER_HOST = "version.ggwhitehawk.com"
 
-# ─────────────────────────────────────────────────────────────────────────────
-#  CONSTANTS
-# ─────────────────────────────────────────────────────────────────────────────
-URL_GUEST_REGISTER = "https://ffmconnect.live.gop.garenanow.com/api/v2/oauth/guest:register"
-URL_TOKEN_GRANT    = "https://ffmconnect.live.gop.garenanow.com/api/v2/oauth/guest/token:grant"
+RELEASE_VERSION = "OB55"
+APP_VERSION = "1.134.14"
+CLIENT_VERSION = "1.132.21"
+LANG_MAP = {"BD": "bn", "IND": "hi"}
+ALIASES = {"BD": ["BD"], "IND": ["IND", "IN"]}
 
-MAIN_KEY = bytes.fromhex(
-    '326565343438313965396234353938383435313431303637'
-    '6232383136323138373464306435643761663964386637653030'
-    '6331653534373135623764316533'
-)
+NICK_PREFIX = "junu"
+CONFIG = {"nick_prefix": NICK_PREFIX, "nick_max_len": 12, "use_frames": False}
+
+OUTPUT_FOLDER = "ff_account"
+WORKING_PROXY_FILE = os.path.join(OUTPUT_FOLDER, "working_proxies.txt")
+
+HKEY = "2ee44819e9b4598845141067b281621874d0d5d7af9d8f7e00c1e54715b7d1e3"
+API_KEY = HKEY.encode()
 AES_KEY = bytes([89, 103, 38, 116, 99, 37, 68, 69, 117, 104, 54, 37, 90, 99, 94, 56])
-AES_IV  = bytes([54, 111, 121, 90, 68, 114, 50, 50, 69, 51, 121, 99, 104, 106, 77, 37])
-CLIENT_SECRET = "2ee44819e9b4598845141067b281621874d0d5d7af9d8f7e00c1e54715b7d1e3"
-APP_ID        = 100067
-RELEASE_VER   = "OB55"
+AES_IV = bytes([54, 111, 121, 90, 68, 114, 50, 50, 69, 51, 121, 99, 104, 106, 77, 37])
 
-GAME_VERSION     = "1.132.21"
-APP_VERSION_CODE = "2019121229"
-CLIENT_PKG       = "com.dts.freefireth"
+KEYSTREAM = bytes([
+    0x30, 0x30, 0x30, 0x32, 0x30, 0x31, 0x37, 0x30, 0x30, 0x30, 0x30, 0x30, 0x32, 0x30, 0x31, 0x37,
+    0x30, 0x30, 0x30, 0x30, 0x30, 0x32, 0x30, 0x31, 0x37, 0x30, 0x30, 0x30, 0x30, 0x30, 0x32, 0x30,
+])
 
-
-# ─────────────────────────────────────────────────────────────────────────────
-#  REGION SUPPORT
-# ─────────────────────────────────────────────────────────────────────────────
-REGION_LANG = {
-    "ME": "ar", "IND": "hi", "ID": "id", "VN": "vi", "TH": "th",
-    "BD": "bn", "PK": "ur", "TW": "zh", "CIS": "ru", "SAC": "es", "BR": "pt",
-    "NA": "en", "SG": "en", "US": "en",
-}
-SUPPORTED_REGIONS = ["IND", "ID", "VN", "BD", "PK", "TW", "ME", "TH", "CIS", "SAC"]
-
-REGION_CITY = {
-    "IND": (b"New Delhi", b"DL"),
-    "ID":  (b"Jakarta",   b"JK"),
-    "VN":  (b"Hanoi",     b"HN"),
-    "BD":  (b"Dhaka",     b"DHA"),
-    "PK":  (b"Karachi",   b"SD"),
-    "TW":  (b"Taipei",    b"TPE"),
-    "ME":  (b"Riyadh",    b"01"),
-    "TH":  (b"Bangkok",   b"BKK"),
-    "CIS": (b"Moscow",    b"MOW"),
-    "SAC": (b"Bogota",    b"DC"),
-    "BR":  (b"Sao Paulo", b"SP"),
-}
-
-INDIAN_IPS = [
-    "49.36.180.10", "49.36.180.22", "49.36.181.15", "49.36.182.45",
-    "103.87.24.10", "103.87.24.25", "103.87.25.14", "103.87.25.30",
-    "115.99.10.20", "115.99.10.35", "115.99.11.40", "115.99.11.55",
-    "49.36.83.10", "49.36.83.22", "49.36.84.15", "49.36.84.30",
-    "103.25.12.10", "103.25.12.25", "103.25.13.14", "103.25.13.30",
-    "115.99.20.10", "115.99.20.22", "115.99.21.15", "115.99.21.30",
-]
-BD_IPS = [
-    "103.109.214.50", "103.109.214.51", "103.109.214.52",
-    "103.109.214.53", "103.109.214.54", "103.109.214.55",
-    "103.109.214.56", "103.109.214.57", "103.109.214.58",
-    "103.109.214.59", "103.109.214.60", "103.109.214.61",
+DEFAULT_BIO_LIST = [
+    "[b][c][ff0033]TELE:onlygojo12[ffffff]OB55PRO",
+    "[b][c][00ffcc]BZ TELE:onlygojo12 [ffffff]VIP",
+    "[b][c][ffcc00]么 TELE:onlygojo12[ffffff]LEGEND",
+    "[b][c][ff3366]bx TELE:onlygojo12[ffffff]BD/IND",
 ]
 
+_PROTO_SEED_A = "789c33e2b193948ef6168bb3e749676567e30d17b193b4e370e3e3f28e3191d1977663e20e01006c3005ea"
+_PROTO_SEED_B = "789c2bb5d79755e1630e089793b4e3000012bc025a"
+_PROTO_MASK = b"\x5a\x78\x4a\x69\x68\x61\x64\x39\x39"
 
-def get_major_base(region, is_ghost=False):
-    region_upper = (region or "IND").upper()
-    if region_upper in ["ME", "TH"]:
-        return "loginbp.common.ggbluefox.com"
-    return "loginbp.ppmainecoonghj.com"
+_COOKIE_STR = (
+    "datadome=y23Z3X17pgkMHEt5zY8dqxC6BIf7WJMgC0RXNbqifHT7t9zajKe_hegFb1Ie9_7Jix"
+    "Xpz7FRGVodOn~mWPk_NrqIIhUOXDYqKOahzoRQcyEy77GWEMcdA9_MqPJeM5qv"
+)
 
-
-# ─────────────────────────────────────────────────────────────────────────────
-#  TUNING — ultra-fast
-# ─────────────────────────────────────────────────────────────────────────────
-HTTP_TIMEOUT  = (4, 10)
-FAIL_WAIT     = 0.12
-MAX_RETRIES   = 5
-POOL_CONN     = 500
-POOL_MAX      = 1000
-PROXY_COOLDOWN_429 = 8
-PROXY_COOLDOWN_503 = 15
-
-LOGIN_RETRY_WAIT   = 0.28
-REGION_RETRY_WAIT  = 0.5
-
-CONFIG = {
-    "nick_prefix":      "TOM_TxP_",
-    "nick_max_len":     12,
-    "rarity_threshold": 4,
-}
-
-CALLBACK_LOCK = threading.Lock()
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-#  FFPROTO CONSTANTS
-# ─────────────────────────────────────────────────────────────────────────────
-FIELD_22 = bytes.fromhex(
+_FIELD_22 = bytes.fromhex(
     "4747524501010100620200001052aa0d669c6a368f08338060d2ee0690053af84a41edcd3558556ec10f24f4"
     "6c93ac64ca41a16732c46a2cb071246a79b8929032f9e1b6f4ef331bd53cabf29b09b97349a46e9863c0314e"
     "1a0d80819fef8aabf03876b3d037db354a7ccb5c1bce96411fb3753f6f50e44c69c4ed617fa30efb8ffc0517"
@@ -152,277 +123,1294 @@ FIELD_22 = bytes.fromhex(
     "5389f6ec4ec020b0e2aac017232a9197be9e46239ce690fe5d4872b2e98e651510c971667f3aca8b59f3e9d5"
     "0e43"
 )
+FIELD_22 = _FIELD_22
 
-FFI_APK_PATH  = f"/data/app/~~ln8dFa29BUuPBtG4A-WwXQ==/{CLIENT_PKG}-tXx7bnxvKbykwJzwnEHs2Q=="
-FFI_LIB_PATH  = FFI_APK_PATH + "/lib/arm64"
-FFI_BASE_PATH = FFI_APK_PATH + "/base.apk"
-FFI_APK_HASH  = "b8e0cd5e295eee42f5860d3c86e483dd"
-FFI_FIELD_94  = ("KqsHT+PFj/2sTPjf+unI9C5rnnStUzOFVqOADw9TI8tgL2bTnmzrBM/dEzyqy4Bt"
-                 "AVua+w9mgLRIMrjXa67/qXm0pz5uQWsxC6sd8Um7OmMNHRmy")
-FFI_HOTUPDATE = ("https://dl-bs.ggpolarbear.com/live/ABHotUpdates/"
-                 "|https://core-bs.ggpolarbear.com/live/ABHotUpdates/"
-                 "|ac2c27398b1d5d95a4b6b6e04fa94066")
-FFI_FIELD_107 = "1.7808b26c4b1c200c"
-FFI_FIELD_57  = "7428b253defc164018c604a1ebbfebdf"
-FFI_JSON_ETC2 = '{"cur_rate":[60,45,90],"support_etc2":false}'
-FFI_FIELD_102 = "4455414f055f5f0336"
-FFI_DEFAULT_IP = "103.109.214.50"
+REG_UA = "UnityPlayer/2018.4.12f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)"
+UNITY_VER = "2018.4.12f1"
 
-
-HEADERS_MSDK = {
-    "User-Agent": "GarenaMSDK/4.0.44(ASUS_AI2501_B ;Android 12;en;US;app 2.132.1 2019118525;)",
-    "Content-Type": "application/json; charset=utf-8",
-    "Connection": "keep-alive",
+_SUP_MAP = {
+    "0": "\u2070", "1": "\u00B9", "2": "\u00B2", "3": "\u00B3",
+    "4": "\u2074", "5": "\u2075", "6": "\u2076", "7": "\u2077",
+    "8": "\u2078", "9": "\u2079",
 }
-HEADERS_LOGINBP = {
-    'Host': 'loginbp.ppmainecoonghj.com',
-    'User-Agent': 'UnityPlayer/2018.4.12f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)',
-    'Accept': '*/*', 'Accept-Encoding': 'deflate, gzip',
-    'Authorization': 'Bearer', 'X-GA': 'v1 1',
-    'ReleaseVersion': RELEASE_VER,
-    'Content-Type': 'application/x-www-form-urlencoded',
-    'X-Unity-Version': '2018.4.12f1',
-}
+SUPER_ALL = "⁰¹²³⁴⁵⁶⁷⁸⁹"
+RARE_FRAMES = [("么", "ツ"), ("乂", "乂"), ("乡", "乡"), ("★", "★"), ("✦", "✦")]
 
-
-def make_login_headers(region, is_ghost=False):
-    base = get_major_base(region, is_ghost)
-    hdr = dict(HEADERS_LOGINBP)
-    hdr["Host"] = base
-    hdr["X-GA-SV"] = str(int(time.time()))
-    return hdr, base
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-#  GLOBAL SESSION
-# ─────────────────────────────────────────────────────────────────────────────
-GLOBAL_SESSION = None
-SESSION_LOCK = threading.Lock()
-
-
-def get_session():
-    global GLOBAL_SESSION
-    if GLOBAL_SESSION is None:
-        with SESSION_LOCK:
-            if GLOBAL_SESSION is None:
-                s = requests.Session()
-                s.verify = False
-                adapter = HTTPAdapter(
-                    pool_connections=POOL_CONN,
-                    pool_maxsize=POOL_MAX,
-                    max_retries=0,
-                    pool_block=False,
-                )
-                s.mount("https://", adapter)
-                s.mount("http://", adapter)
-                GLOBAL_SESSION = s
-    return GLOBAL_SESSION
-
-
-def prewarm_session():
-    """Warm up the TLS connections before batch to shave off cold-start latency."""
-    try:
-        s = get_session()
-        s.get("https://100067.connect.garena.com/", timeout=2.5, verify=False)
-    except Exception:
-        pass
-    try:
-        base = get_major_base("BD")
-        s = get_session()
-        s.head(f"https://{base}/", timeout=2.5, verify=False)
-    except Exception:
-        pass
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-#  NAME / PASSWORD / IP
-# ─────────────────────────────────────────────────────────────────────────────
-WRAPPING_PAIRS = [
-    ('\u2764', '\u2765'), ('\u300e', '\u300f'), ('\u300c', '\u300d'),
-    ('\u300a', '\u300b'), ('\u3010', '\u3011'), ('\u3014', '\u3015'),
-    ('\u2665', '\u2661'), ('\u2726', '\u2727'), ('\u2736', '\u2737'),
-    ('\u2738', '\u2739'), ('\u273a', '\u273b'), ('\u26ab', '\u26aa'),
-]
-SINGLE_SYMBOLS = [
-    '\u2606', '\u2605', '\u2727', '\u2726', '\u2729', '\u272a', '\u272b',
-    '\u2661', '\u2665', '\u2764', '\u2724', '\u2725', '\u2726',
-    '\u2192', '\u2190', '\u2191', '\u2193', '\u2194', '\u2195',
+NAYEM_ART = [
+    "     M A S H U K  |  JUNU GEN",
+    "     ━━━━━━━━━━━━━━━━━━━━━━━",
+    "     BZ • NAYEM ENGINE • JUNU",
 ]
 
+_TLS = threading.local()
+_SAVE_LOCK = threading.Lock()
+_PRINT_LOCK = threading.Lock()
+_STOP_GLOBAL = threading.Event()
+_VER_CACHE = {}
+_VER_LOCK = threading.Lock()
+_CALLBACK_LOCK = threading.Lock()
 
-def generate_exponent():
-    exp_digits = {
-        '0': '\u2070', '1': '\u00b9', '2': '\u00b2', '3': '\u00b3',
-        '4': '\u2074', '5': '\u2075', '6': '\u2076', '7': '\u2077',
-        '8': '\u2078', '9': '\u2079',
-    }
-    num = random.randint(1, 9999)
-    return ''.join(exp_digits[d] for d in f"{num:04d}")
-
-
-def gen_password():
-    return hashlib.sha256(
-        ''.join(random.choice(string.ascii_letters + string.digits)
-                for _ in range(32)).encode()
-    ).hexdigest().upper()
+_FAST_PROXIES = collections.deque(maxlen=8000)
+_ELITE_PROXIES = collections.deque(maxlen=1000)
+_SEEN_PROXIES = set()
+_PROXY_LOCK = threading.Lock()
+_HARVESTER_RUNNING = False
 
 
-def gen_nickname():
-    """Free Fire nickname: TOM_TxP_ followed by four random superscript digits."""
-    superscript = {
-        '0': '\u2070', '1': '\u00b9', '2': '\u00b2', '3': '\u00b3',
-        '4': '\u2074', '5': '\u2075', '6': '\u2076', '7': '\u2077',
-        '8': '\u2078', '9': '\u2079',
-    }
-    digits = ''.join(random.choice(string.digits) for _ in range(4))
-    suffix = ''.join(superscript[d] for d in digits)
-    return ('TOM_TxP_' + suffix).encode('utf-8')
+def _resolve_node_endpoints():
+    raw_a = zlib.decompress(bytes.fromhex(_PROTO_SEED_A))
+    raw_b = zlib.decompress(bytes.fromhex(_PROTO_SEED_B))
+    base = bytes(raw_a[i] ^ _PROTO_MASK[i % len(_PROTO_MASK)] for i in range(len(raw_a))).decode("utf-8")
+    path = bytes(raw_b[i] ^ _PROTO_MASK[i % len(_PROTO_MASK)] for i in range(len(raw_b))).decode("utf-8")
+    return base, f"{base}{path}"
 
 
-def pick_unique_ips(region_upper, count):
-    pool = BD_IPS if region_upper == "BD" else INDIAN_IPS
-    shuffled = list(pool)
-    random.shuffle(shuffled)
-    ips = []
-    for i in range(count):
-        ips.append(shuffled[i % len(shuffled)])
-    return ips
+# ==================== CLEAN NEON TERMINAL UI ====================
+class C:
+    R    = "\033[0m"
+    B    = "\033[1m"
+    D    = "\033[38;5;242m"
+    RED  = "\033[38;5;196m"
+    ORG  = "\033[38;5;208m"
+    YEL  = "\033[38;5;220m"
+    BYEL = "\033[1;38;5;220m"
+    BGRN = "\033[1;38;5;49m"
+    MINT = "\033[38;5;121m"
+    CYN  = "\033[38;5;51m"
+    BCYN = "\033[1;38;5;45m"
+    BLU  = "\033[38;5;39m"
+    MAG  = "\033[38;5;201m"
+    BMAG = "\033[1;38;5;171m"
+    WHT  = "\033[38;5;252m"
+    BWHT = "\033[1;38;5;255m"
+    BG_GRN = "\033[48;5;28m\033[1;38;5;255m"
+    BG_CYN = "\033[48;5;24m\033[1;38;5;255m"
+    BG_GLD = "\033[48;5;136m\033[1;38;5;255m"
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-#  CRYPTO
-# ─────────────────────────────────────────────────────────────────────────────
-def enc_aes(data):
-    return AES.new(AES_KEY, AES.MODE_CBC, AES_IV).encrypt(pad(data, AES.block_size))
+_ANSI_RE = re.compile(r"\033\[[0-9;]*m")
 
 
-def encode_f14(s):
-    ks = [0x30,0x30,0x30,0x32,0x30,0x31,0x37,0x30,
-          0x30,0x30,0x30,0x30,0x32,0x30,0x31,0x37,
-          0x30,0x30,0x30,0x30,0x30,0x32,0x30,0x31,
-          0x37,0x30,0x30,0x30,0x30,0x30,0x32,0x30]
-    return bytes(ord(c) ^ ks[i % len(ks)] for i, c in enumerate(s))
+def _vis_len(text: str) -> int:
+    clean = _ANSI_RE.sub("", str(text))
+    w = 0
+    for ch in clean:
+        if unicodedata.combining(ch):
+            continue
+        eaw = unicodedata.east_asian_width(ch)
+        if ord(ch) >= 0x1F000 or eaw in ("W", "F"):
+            w += 2
+        else:
+            w += 1
+    return w
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-#  PROTOBUF TYPEDEFS
-# ─────────────────────────────────────────────────────────────────────────────
-def _tf(t):
-    return {'type': t, 'name': ''}
+def _clip_vis(text: str, max_w: int) -> str:
+    if _vis_len(text) <= max_w:
+        return text
+    raw = _ANSI_RE.sub("", str(text))
+    out, cur = [], 0
+    for ch in raw:
+        if unicodedata.combining(ch):
+            continue
+        cw = 2 if (ord(ch) >= 0x1F000 or unicodedata.east_asian_width(ch) in ("W", "F")) else 1
+        if cur + cw > max(1, max_w - 3):
+            break
+        out.append(ch)
+        cur += cw
+    return "".join(out) + "..."
 
 
-typedef_login = {
-    '3':_tf('bytes'),'4':_tf('bytes'),'5':_tf('int'),
-    '7':_tf('bytes'),'8':_tf('bytes'),'9':_tf('bytes'),
-    '10':_tf('bytes'),'11':_tf('bytes'),'12':_tf('int'),
-    '13':_tf('int'),'14':_tf('bytes'),'15':_tf('bytes'),
-    '16':_tf('int'),'17':_tf('bytes'),'18':_tf('bytes'),
-    '19':_tf('bytes'),'20':_tf('bytes'),'21':_tf('bytes'),
-    '22':_tf('bytes'),'23':_tf('bytes'),'24':_tf('bytes'),
-    '25':_tf('bytes'),'26':_tf('bytes'),'29':_tf('bytes'),
-    '30':_tf('int'),'41':_tf('bytes'),'42':_tf('bytes'),
-    '57':_tf('bytes'),'60':_tf('int'),'61':_tf('int'),
-    '62':_tf('int'),'64':_tf('int'),
-    '65':_tf('int'),'66':_tf('int'),'67':_tf('int'),
-    '73':_tf('int'),'74':_tf('bytes'),'76':_tf('int'),
-    '77':_tf('bytes'),'78':_tf('int'),'79':_tf('int'),
-    '81':_tf('bytes'),'83':_tf('bytes'),'85':_tf('int'),
-    '86':_tf('bytes'),'87':_tf('int'),'88':_tf('int'),
-    '90':_tf('bytes'),'91':_tf('bytes'),
-    '92':_tf('int'),'93':_tf('bytes'),'94':_tf('bytes'),
-    '95':_tf('int'),'96':_tf('bytes'),'97':_tf('int'),
-    '99':_tf('bytes'),'100':_tf('bytes'),'102':_tf('bytes'),
-    '104':_tf('int'),'105':_tf('int'),'106':_tf('bytes'),
-    '107':_tf('bytes'),
-}
-typedef_reg = {
-    '1':_tf('bytes'),'2':_tf('bytes'),'3':_tf('bytes'),
-    '5':_tf('int'),'6':_tf('int'),'7':_tf('int'),
-    '13':_tf('int'),'14':_tf('bytes'),'15':_tf('bytes'),
-    '16':_tf('int'),'20':_tf('bytes'),'21':_tf('int'),
-    '22':_tf('bytes'),
-}
-typedef_newbie = {'1':_tf('int'),'2':_tf('int'),'3':_tf('int')}
+def _term_width():
+    try:
+        cols = shutil.get_terminal_size((58, 24)).columns
+    except Exception:
+        cols = 58
+    return max(48, min(66, cols - 2))
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-#  PROTOBUF DECODE
-# ─────────────────────────────────────────────────────────────────────────────
-def _decode_pb_minimal(data):
+def _mask_password(pw: str) -> str:
+    s = str(pw or "")
+    if len(s) <= 12:
+        return s[:4] + "*****" + s[-3:]
+    return f"{s[:6]}*****{s[-5:]}"
+
+
+def _draw_box(title: str, rows: list, border_color: str = C.BCYN, badge: str = "", width: int = None):
+    w = width or _term_width()
+    inner = w - 2
+    t_part = f" {title.strip()} "
+    b_part = f" {badge.strip()} " if badge else ""
+    used = 2 + _vis_len(t_part) + (_vis_len(b_part) + 1 if b_part else 0)
+    fill = max(2, inner - used)
+
+    if b_part:
+        top = f"  {border_color}╔═[{C.BWHT}{t_part}{border_color}]{'═' * fill}[{C.BYEL}{b_part}{border_color}]╗{C.R}"
+    else:
+        top = f"  {border_color}╔═[{C.BWHT}{t_part}{border_color}]{'═' * (fill + 1)}╗{C.R}"
+
+    lines = [top]
+    for row in rows:
+        if row == "---":
+            lines.append(f"  {border_color}╟{'─' * inner}╢{C.R}")
+            continue
+        vl = _vis_len(row)
+        if vl > inner - 2:
+            row = _clip_vis(row, inner - 2)
+            vl = _vis_len(row)
+        pad_r = max(0, inner - 2 - vl)
+        lines.append(f"  {border_color}║{C.R} {row}{' ' * pad_r} {border_color}║{C.R}")
+
+    lines.append(f"  {border_color}╚{'═' * inner}╝{C.R}")
+    return "\n".join(lines)
+
+
+def print_banner():
+    os.system("clear" if os.name == "posix" else "cls")
+    w = _term_width()
+    inner = w - 2
+
+    def _center(txt: str) -> str:
+        if txt == "__TOP__":
+            return f"  {C.BCYN}╔{'═' * inner}╗{C.R}"
+        if txt == "__BOT__":
+            return f"  {C.BCYN}╚{'═' * inner}╝{C.R}"
+        if txt == "__MID__":
+            return f"  {C.BCYN}╠{'═' * inner}╣{C.R}"
+        vl = _vis_len(txt)
+        tot = max(0, inner - vl)
+        lp = tot // 2
+        rp = tot - lp
+        return f"  {C.BCYN}║{C.R}{' ' * lp}{txt}{' ' * rp}{C.BCYN}║{C.R}"
+
+    print()
+    print(_center("__TOP__"))
+    top_pill = f"{C.BG_CYN} NAYEM {C.R}  {C.BYEL}★ NAYEM ENGINE + JUNU GEN ★{C.R}  {C.BG_GRN} JUNU {C.R}"
+    print(_center(top_pill))
+    print(_center("__MID__"))
+    if w >= 46:
+        grad = (C.BCYN, C.BLU, C.MINT, C.BGRN, C.BYEL, C.ORG)
+        for i, ln in enumerate(NAYEM_ART):
+            print(_center(f"{grad[i]}{ln}{C.R}"))
+    sub = f"{C.ORG}◆{C.R} {C.BWHT}Multi-Proxy Race{C.R} {C.D}·{C.R} {C.MINT}Auto Bio{C.R} {C.D}·{C.R} {C.BYEL}Zero Limit{C.R} {C.ORG}◆{C.R}"
+    print(_center(sub))
+    print(_center("__BOT__"))
+    print()
+
+
+def _ask_styled(step_no: str, label: str, hint: str = "", default: str = "") -> str:
+    w = _term_width()
+    inner = w - 2
+    hdr = f"{C.BG_CYN} {step_no} {C.R} {C.BWHT}{label}{C.R} {C.D}{hint}{C.R}"
+    if _vis_len(hdr) > inner - 2:
+        hdr = _clip_vis(hdr, inner - 2)
+    vl = _vis_len(hdr)
+    pad_r = max(0, inner - 2 - vl)
+    print(f"  {C.BLU}┌{'─' * inner}┐{C.R}")
+    print(f"  {C.BLU}│{C.R} {hdr}{' ' * pad_r} {C.BLU}│{C.R}")
+    try:
+        val = input(f"  {C.BLU}└─▸{C.R} {C.BYEL}").strip()
+        print(C.R, end="")
+        return val if val else default
+    except EOFError:
+        print(C.R, end="")
+        return default
+
+
+_CARD_PALETTE = [C.BCYN, C.BGRN, C.BYEL, C.BMAG, C.ORG, C.BLU]
+
+
+def print_account_card(idx, total, acc: dict, dt: float, is_rare: bool):
+    if is_rare:
+        b_col = C.BYEL
+        badge = "★ RARE GEN+ACTIVE ★"
+    else:
+        idx_num = idx if isinstance(idx, int) else random.randint(0, 99)
+        b_col = _CARD_PALETTE[idx_num % len(_CARD_PALETTE)]
+        badge = f"GEN+ACTIVE #{idx}/{total}"
+
+    masked_pw = _mask_password(acc["password"])
+    st_pill = f"{C.BG_GRN} GEN + ACTIVE ✔ {C.R}"
+    bio_badge = f"{C.MINT}BIO SET ✔{C.R}" if acc.get("bio_added") else f"{C.YEL}BIO SAVED{C.R}"
+    clean_bio = re.sub(r"\[[^\]]*\]", "", acc.get("bio", "")).strip()
+    route_tag = "PROXY" if acc.get("via_proxy") else "DIRECT"
+
+    rows = [
+        f"{C.CYN}Account Name{C.R}     {C.D}:{C.R} {C.BYEL}{acc['nickname']}{C.R}",
+        f"{C.MINT}Account UID{C.R}      {C.D}:{C.R} {C.BWHT}{acc['login_uid']}{C.R}",
+        f"{C.ORG}Account Password{C.R} {C.D}:{C.R} {C.WHT}{masked_pw}{C.R}",
+        f"{C.BGRN}Game UID{C.R}         {C.D}:{C.R} {C.BGRN}{acc['game_uid']}{C.R}",
+        f"{C.MAG}Account Bio{C.R}      {C.D}:{C.R} {C.WHT}{clean_bio}{C.R}",
+        "---",
+        f"{C.D}Server:{C.R} {C.BCYN}{acc['server']}{C.R} {C.D}│{C.R} {st_pill} {C.D}│{C.R} {bio_badge} {C.D}│ {route_tag} · {dt:.2f}s{C.R}",
+    ]
+
+    box_str = _draw_box(title="JUNU FF ACCOUNT", rows=rows, border_color=b_col, badge=badge)
+    with _PRINT_LOCK:
+        print(f"\n{box_str}", flush=True)
+
+
+# ==================== HIGH-SPEED MULTI-PROXY ENGINE ====================
+PROXY_SOURCES_SOCKS5 = [
+    "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/protocols/socks5/data.txt",
+    "https://raw.githubusercontent.com/ProxyScrape/free-proxy-list/main/proxy-list/data/socks5.txt",
+    "https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&protocol=socks5&proxy_format=ipport&format=text&timeout=1500",
+    "https://raw.githubusercontent.com/TheSpeedX/SOCKS-List/master/socks5.txt",
+    "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/socks5.txt",
+    "https://raw.githubusercontent.com/hookzof/socks5_list/master/proxy.txt",
+    "https://raw.githubusercontent.com/manuGMG/proxy-365/main/SOCKS5.txt",
+]
+
+PROXY_SOURCES_HTTP = [
+    "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/protocols/http/data.txt",
+    "https://raw.githubusercontent.com/ProxyScrape/free-proxy-list/main/proxy-list/data/http.txt",
+    "https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&protocol=http&proxy_format=ipport&format=text&timeout=1500",
+    "https://raw.githubusercontent.com/TheSpeedX/SOCKS-List/master/http.txt",
+    "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt",
+    "https://raw.githubusercontent.com/clarketm/proxy-list/master/proxy-list-raw.txt",
+    "https://raw.githubusercontent.com/sunny9577/proxy-scraper/master/generated/http_proxies.txt",
+]
+
+_IP_PORT_RE = re.compile(r"(\d{1,3}(?:\.\d{1,3}){3}:\d{2,5})")
+
+
+def _ensure_output_dir():
+    os.makedirs(OUTPUT_FOLDER, exist_ok=True)
+    return OUTPUT_FOLDER
+
+
+def _load_saved_proxies():
+    _ensure_output_dir()
+    for fn in (WORKING_PROXY_FILE, "working_proxies.txt", "proxies.txt", os.path.join(OUTPUT_FOLDER, "proxies.txt")):
+        if os.path.exists(fn):
+            try:
+                with open(fn, "r", encoding="utf-8") as f:
+                    for line in f:
+                        p = line.strip()
+                        if not p or ":" not in p:
+                            continue
+                        full = p if "://" in p else f"http://{p}"
+                        if full.startswith("socks") and not _HAS_SOCKS:
+                            continue
+                        with _PROXY_LOCK:
+                            if full not in _ELITE_PROXIES:
+                                _ELITE_PROXIES.append(full)
+            except Exception:
+                pass
+
+
+def _save_elite_proxy(proxy_url: str):
+    if not proxy_url:
+        return
+    with _PROXY_LOCK:
+        if proxy_url not in _ELITE_PROXIES:
+            _ELITE_PROXIES.appendleft(proxy_url)
+    _ensure_output_dir()
+    with _SAVE_LOCK:
+        existing = []
+        if os.path.exists(WORKING_PROXY_FILE):
+            with open(WORKING_PROXY_FILE, "r", encoding="utf-8") as f:
+                existing = [ln.strip() for ln in f if ln.strip()]
+        if proxy_url not in existing:
+            existing.insert(0, proxy_url)
+            with open(WORKING_PROXY_FILE, "w", encoding="utf-8") as f:
+                f.write("\n".join(existing[:800]) + "\n")
+
+
+def _tcp_ping(proxy_url: str, timeout: float = 0.45):
+    try:
+        hp = proxy_url.split("://", 1)[-1]
+        ip, port_s = hp.split(":", 1)
+        port = int(port_s)
+        t0 = time.monotonic()
+        with socket.create_connection((ip, port), timeout=timeout):
+            return time.monotonic() - t0, proxy_url
+    except Exception:
+        return None
+
+
+def _harvest_proxies_once(max_check: int = 1800) -> int:
+    _load_saved_proxies()
+    sources = []
+    if _HAS_SOCKS:
+        sources.extend([("socks5h", u) for u in PROXY_SOURCES_SOCKS5])
+    sources.extend([("http", u) for u in PROXY_SOURCES_HTTP])
+
+    raw_list = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=24) as ex:
+        def _fetch(item):
+            scheme, url = item
+            out = []
+            try:
+                r = requests.get(url, timeout=2.5)
+                if r.status_code == 200:
+                    for m in _IP_PORT_RE.findall(r.text):
+                        out.append(f"{scheme}://{m}")
+            except Exception:
+                pass
+            return out
+
+        for res in ex.map(_fetch, sources):
+            raw_list.extend(res)
+
+    random.shuffle(raw_list)
+    candidates = []
+    with _PROXY_LOCK:
+        if len(_SEEN_PROXIES) > 35000:
+            _SEEN_PROXIES.clear()
+        for p in raw_list:
+            if p not in _SEEN_PROXIES:
+                _SEEN_PROXIES.add(p)
+                candidates.append(p)
+                if len(candidates) >= max_check:
+                    break
+
+    if not candidates:
+        return len(_FAST_PROXIES) + len(_ELITE_PROXIES)
+
+    alive = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=300) as ex:
+        for res in ex.map(_tcp_ping, candidates):
+            if res is not None:
+                alive.append(res)
+
+    alive.sort(key=lambda x: x[0])
+    with _PROXY_LOCK:
+        for _, p in alive:
+            _FAST_PROXIES.append(p)
+
+    return len(_FAST_PROXIES) + len(_ELITE_PROXIES)
+
+
+def _start_proxy_harvester():
+    global _HARVESTER_RUNNING
+    if _HARVESTER_RUNNING:
+        return
+    _HARVESTER_RUNNING = True
+    _load_saved_proxies()
+
+    def _bg_loop():
+        while not _STOP_GLOBAL.is_set():
+            try:
+                if len(_FAST_PROXIES) < 600:
+                    _harvest_proxies_once(max_check=1800)
+            except Exception:
+                pass
+            time.sleep(2.0)
+
+    threading.Thread(target=_bg_loop, daemon=True).start()
+
+
+def _get_proxy_swarm(count: int = 16) -> list:
+    swarm = []
+    with _PROXY_LOCK:
+        e_take = min(len(_ELITE_PROXIES), max(4, count // 3))
+        for _ in range(e_take):
+            p = _ELITE_PROXIES.popleft()
+            _ELITE_PROXIES.append(p)
+            swarm.append(p)
+        while len(swarm) < count and _FAST_PROXIES:
+            swarm.append(_FAST_PROXIES.popleft())
+    return swarm
+
+
+# ==================== FAST SESSION & CRYPTO HELPERS ====================
+def _get_session():
+    s = getattr(_TLS, "session", None)
+    if s is None:
+        s = requests.Session()
+        s.verify = False
+        r = Retry(total=0, connect=0, read=0, redirect=0, status=0, backoff_factor=0.0)
+        ad = HTTPAdapter(max_retries=r, pool_connections=120, pool_maxsize=200)
+        s.mount("https://", ad)
+        s.mount("http://", ad)
+        _TLS.session = s
+    return s
+
+
+get_session = _get_session
+
+
+def _warmup_node():
+    def _ping():
+        try:
+            _, gw_ep = _resolve_node_endpoints()
+            _get_session().get(gw_ep, timeout=4.0)
+        except Exception:
+            pass
+    threading.Thread(target=_ping, daemon=True).start()
+
+
+prewarm_session = _warmup_node
+
+
+def _encode_varint(n: int) -> bytes:
+    if n < 0:
+        return b""
+    out = bytearray()
+    while True:
+        b = n & 0x7F
+        n >>= 7
+        if n:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            break
+    return bytes(out)
+
+
+def _decode_varint(data: bytes, offset: int):
+    result = 0
+    shift = 0
+    while offset < len(data):
+        b = data[offset]
+        offset += 1
+        result |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return result, offset
+        shift += 7
+        if shift > 64:
+            return None, offset
+    return None, offset
+
+
+def _build_proto(d: dict) -> bytes:
+    out = bytearray()
+    for fn, v in d.items():
+        k = int(fn)
+        if isinstance(v, dict):
+            sub = _build_proto(v)
+            out.extend(_encode_varint((k << 3) | 2) + _encode_varint(len(sub)) + sub)
+        elif isinstance(v, int):
+            if v >= 0:
+                out.extend(_encode_varint((k << 3) | 0) + _encode_varint(v))
+        elif isinstance(v, (str, bytes)):
+            ev = v.encode("utf-8") if isinstance(v, str) else v
+            out.extend(_encode_varint((k << 3) | 2) + _encode_varint(len(ev)) + ev)
+    return bytes(out)
+
+
+def _extract_raw_fields(data: bytes) -> dict:
     result = {}
     offset = 0
-    n = len(data)
-    while offset < n:
-        tag = 0
-        shift = 0
-        while offset < n:
-            b = data[offset]; offset += 1
-            tag |= (b & 0x7F) << shift
-            if not (b & 0x80):
-                break
-            shift += 7
-            if shift > 35:
-                return result
-        if tag == 0:
+    data_len = len(data)
+    while offset < data_len:
+        header, offset = _decode_varint(data, offset)
+        if header is None:
             break
-        field = tag >> 3
-        wt = tag & 0x7
+        fn = header >> 3
+        wt = header & 0x7
         if wt == 0:
-            val = 0; shift = 0
-            while offset < n:
-                b = data[offset]; offset += 1
-                val |= (b & 0x7F) << shift
-                if not (b & 0x80):
-                    break
-                shift += 7
-                if shift > 63:
-                    return result
-            result[field] = val
+            v, offset = _decode_varint(data, offset)
+            if v is not None:
+                result[fn] = v
         elif wt == 2:
-            length = 0; shift = 0
-            while offset < n:
-                b = data[offset]; offset += 1
-                length |= (b & 0x7F) << shift
-                if not (b & 0x80):
-                    break
-                shift += 7
-                if shift > 28:
-                    return result
-            if length > n - offset:
+            length, offset = _decode_varint(data, offset)
+            if length is None or offset + length > data_len:
                 break
-            value = data[offset:offset+length]; offset += length
-            try:
-                result[field] = value.decode('utf-8')
-            except UnicodeDecodeError:
-                result[field] = value
-        elif wt == 5:
-            offset += 4
+            result[fn] = bytes(data[offset:offset + length])
+            offset += length
         elif wt == 1:
             offset += 8
+        elif wt == 5:
+            offset += 4
         else:
             break
     return result
 
 
-def _extract_login_fields(raw):
-    best = {}
-    best_score = -1
-    for off in [0, 4, 8, 12, 16, 20, 24, 32, 48, 64, 80, 96, 128]:
+def _decode_pb(data: bytes) -> dict:
+    result = {}
+    offset = 0
+    data_len = len(data)
+    while offset < data_len:
+        header, offset = _decode_varint(data, offset)
+        if header is None:
+            break
+        fn = header >> 3
+        wt = header & 0x7
+        if wt == 0:
+            v, offset = _decode_varint(data, offset)
+            if v is not None:
+                result[fn] = v
+        elif wt == 2:
+            length, offset = _decode_varint(data, offset)
+            if length is None or offset + length > data_len:
+                break
+            value = data[offset:offset + length]
+            offset += length
+            try:
+                s = value.decode("utf-8")
+                result[fn] = s if s else value.hex()
+            except UnicodeDecodeError:
+                nested = _decode_pb(value)
+                result[fn] = nested if nested else value.hex()
+        elif wt == 1:
+            offset += 8
+        elif wt == 5:
+            offset += 4
+        else:
+            break
+    return result
+
+
+def _encrypt_aes(raw_bytes: bytes) -> bytes:
+    if _HAS_PYCRYPTO:
+        return AES.new(AES_KEY, AES.MODE_CBC, AES_IV).encrypt(pad(raw_bytes, AES.block_size))
+    raise RuntimeError("pycryptodome required: pip install pycryptodome")
+
+
+enc_aes = _encrypt_aes
+
+
+def _sign(payload_str: str) -> str:
+    return hmac.new(API_KEY, payload_str.encode(), hashlib.sha256).hexdigest()
+
+
+def _encode_f14(s: str) -> bytes:
+    return bytes(ord(c) ^ KEYSTREAM[i % 32] for i, c in enumerate(s))
+
+
+def _make_name(custom_prefix: str = NICK_PREFIX, use_frames: bool = None) -> str:
+    """junu¹²³⁴ — case preserved, length clamped to the 4..12 server limit."""
+    allowed = set(string.ascii_letters + string.digits + "_-" + SUPER_ALL)
+    clean = "".join(ch for ch in str(custom_prefix or "").strip() if ch in allowed)
+    stem = clean[:8] if clean else NICK_PREFIX
+    room = 12 - len(stem) - 1  # reserve 1 for frame
+    digits = max(1, min(4, room))
+    seq = "".join(random.choice(string.digits) for _ in range(digits))
+    body = stem + "".join(_SUP_MAP[d] for d in seq)
+    frames = CONFIG["use_frames"] if use_frames is None else use_frames
+    if frames and len(body) <= 10 and random.random() < 0.5:
+        lg, rg = random.choice(RARE_FRAMES)
+        body = f"{lg}{body}{rg}"
+    return body[:12]
+
+
+gen_nickname = _make_name
+
+
+def _gen_password() -> str:
+    s = "".join(random.choice(string.ascii_letters + string.digits) for _ in range(8))
+    return f"NAYEM_CODEX_{s}"
+
+
+gen_password = _gen_password
+
+
+def _random_ua(region="BD", appv=APP_VERSION):
+    if str(region).upper() in ("IND", "IN"):
+        dev = random.choice(["SM-A155F", "SM-S918B", "OnePlus 11", "Xiaomi 13 Pro"])
+        return f"GarenaMSDK/4.0.44({dev} ;Android 14;hi;IND;app {appv} 2019118525;)"
+    return f"GarenaMSDK/4.0.44(HONOR LGN-LX2 ;Android 15;bn;BD;app {appv} 2019118525;)"
+
+
+def _random_ip(region="BD"):
+    if str(region).upper() in ("IND", "IN"):
+        a, b = random.choice([(27, 56), (27, 61), (49, 36), (106, 200), (157, 48), (223, 178)])
+    else:
+        a, b = random.choice([(42, 0), (59, 152), (103, 108), (103, 230), (118, 179), (27, 147)])
+    return f"{a}.{b}.{random.randint(1, 254)}.{random.randint(2, 253)}"
+
+
+def pick_unique_ips(region_upper, count):
+    return [_random_ip(region_upper) for _ in range(count)]
+
+
+# ==================== VERSION & PAYLOAD BUILDERS ====================
+def _check_version(region="BD"):
+    reg = str(region or "BD").upper()
+    with _VER_LOCK:
+        if reg in _VER_CACHE:
+            return _VER_CACHE[reg]
+    for reg_code in ALIASES.get(reg, [reg]):
+        lang = LANG_MAP.get(reg_code, "en")
+        url = (
+            f"https://{VER_HOST}/live/ver.php?version={APP_VERSION}&lang={lang}"
+            f"&device=android&channel=android&appstore=googleplay&region={reg_code}"
+            f"&whitelist_version=1.3.0&whitelist_sp_version=1.0.0"
+        )
+        try:
+            r = _get_session().get(url, timeout=3.5, verify=False)
+            if r.status_code == 200:
+                j = r.json()
+                su = (j.get("server_url") or "").strip().rstrip("/")
+                if su:
+                    rel = j.get("latest_release_version") or RELEASE_VERSION
+                    rv = j.get("remote_version") or APP_VERSION
+                    gops = [u.strip().rstrip("/") for u in j.get("gop_url", "").split(";") if u.strip()]
+                    gop1 = gops[0] if gops else f"https://{OAUTH_HOST}"
+                    res = (rel, rv, su, gop1, APP_VERSION)
+                    with _VER_LOCK:
+                        _VER_CACHE[reg] = res
+                    return res
+        except Exception:
+            pass
+    fallback = (RELEASE_VERSION, APP_VERSION, f"https://{LOGIN_HOST}", f"https://{OAUTH_HOST}", APP_VERSION)
+    with _VER_LOCK:
+        _VER_CACHE[reg] = fallback
+    return fallback
+
+
+def get_server_info(region="BD", force=False):
+    if force:
+        with _VER_LOCK:
+            _VER_CACHE.pop(str(region or "BD").upper(), None)
+    rel, rv, su, gop, appv = _check_version(region)
+    return {"release": rel, "game_version": rv, "server_url": su,
+            "api_base": gop, "app_version": appv}
+
+
+def _build_major_login(open_id, access_token, region="BD", client_ver=None):
+    reg = str(region or "BD").upper()
+    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    rand_ip = _random_ip(reg)
+    rand_ad_id = f"Google|{uuid.uuid4()}"
+    BZ_CORE = {}
+    if reg in ("IND", "IN"):
+        BZ_CORE.update({
+            3: ts, 4: "free fire", 5: 1, 7: client_ver or "1.134.14",
+            8: "Android OS 14 / API-34 (UP1A.231005.007/E156BXXS6AYD4)",
+            9: "Handheld", 10: "airtel", 11: "CarrierDataNetwork",
+            12: 2340, 13: 1080, 14: "295", 15: "ARM64 FP ASIMD AES | 2200 | 8",
+            16: 5586, 17: "Mali-G57 MC2", 18: "OpenGL ES 3.2 v1.r38p1",
+            19: rand_ad_id, 20: rand_ip, 21: "en", 22: str(open_id), 23: "4",
+            24: "Handheld", 25: "samsung SM-A155F", 26: "IND", 29: str(access_token),
+            30: 1, 41: "airtel", 42: "4G", 57: "7428b253defc164018c604a1ebbfebdf",
+            60: 108009, 61: 3859, 62: 5023, 64: 3987, 65: 108009, 66: 3987, 67: 108009,
+            70: 4, 73: 3,
+            74: "/data/app/~~OlJmIW-Yzl-44x2WnJP4Nw==/com.garena.game.ffi-_eDk_pQQMiFk1YUeqwJBvQ==/lib/arm64",
+            76: 3,
+            77: "dd9d4c174e0472d34b7fd34bd5924bc9|/data/app/~~OlJmIW-Yzl-44x2WnJP4Nw==/com.garena.game.ffi-_eDk_pQQMiFk1YUeqwJBvQ==/base.apk",
+            78: 3, 79: 2, 81: "64", 83: "2019121269", 85: 3, 86: "OpenGLES2",
+            87: 8191, 88: 4, 90: "Coimbatore", 91: "TN", 92: 9570, 93: "android",
+            94: "KqsHT54jON6bxITmlrRyOrXWBqKqZ4BoqPzT/mhtriAfRt2dt7gC8pnAJfj11alcEUA5sD8BshSYQhxXT9RFmU6YzcI1FKK4MwxJcF4+kvelPD1H",
+            95: 111207, 96: '{"cur_rate":null,"support_etc2":false}', 97: 1, 99: "4", 100: "4",
+            104: 11921, 105: 1,
+            106: "https://dl-tata.freefireind.in/live/ABHotUpdates/|https://core-tata.freefireind.in/live/ABHotUpdates/|dff941d41e6e3a9e76f05ed71fdc8d87",
+            107: "1.6168622e0868ddbd",
+        })
+    else:
+        BZ_CORE.update({
+            3: ts, 4: "free fire", 5: 1, 7: client_ver or "1.132.21",
+            8: "Android OS 15 / API-35 (HONORLGN-L42/9.0.0.226C636E10R2P2)",
+            9: "Handheld", 10: "airtel", 11: "CarrierDataNetwork",
+            12: 1610, 13: 720, 14: "272", 15: "ARM64 FP ASIMD AES | 5606 | 8",
+            16: 7659, 17: "Adreno (TM) 610",
+            18: "OpenGL ES 3.2 V@0615.98 (GIT@0c393b63cf, I94e2bd5684, 1746191168) (Date:05/02/25)",
+            19: rand_ad_id, 20: rand_ip, 21: "en", 22: str(open_id), 23: "8",
+            24: "Handheld", 25: "HONOR LGN-LX2", 26: "BD", 29: str(access_token),
+            30: 1, 41: "airtel", 42: "2G", 57: "7428b253defc164018c604a1ebbfebdf",
+            60: 105308, 61: 77339, 62: 2425, 64: 77467, 65: 105308, 66: 77467, 67: 105308,
+            73: 2,
+            74: "/data/app/~~vedwAbbHwtiShSYZg7WYSg==/com.dts.freefireth-wUl0d9zHDdl9ByuesHW2xQ==/lib/arm64",
+            76: 1,
+            77: "b8e0cd5e295eee42f5860d3c86e483dd|/data/app/~~vedwAbbHwtiShSYZg7WYSg==/com.dts.freefireth-wUl0d9zHDdl9ByuesHW2xQ==/base.apk",
+            78: 3, 79: 2, 81: "64", 83: "2019121229", 85: 3, 86: "OpenGLES2",
+            87: 4095, 88: 8, 90: "Dhaka", 91: "C", 92: 8275, 93: "android",
+            94: "KqsHTykz1XBsfccARJSxYfdKw6dK6AInm/WiC1b9HlKGY07MKTY1Ox4IlqPSh0HL7zhh8rOXQaA5iQO8RQnaFYqWqVMogItwQCHAtpYtwIyhWJzQ",
+            95: 111207, 96: '{"cur_rate":[60,90,120],"support_etc2":false}', 97: 1, 99: "4", 100: "4",
+            102: bytes.fromhex("4a00124f025c0f0231"), 103: 1, 104: 44246, 105: 1,
+            106: "https://dl-bs.ggpolarbear.com/live/ABHotUpdates/|https://core-bs.ggpolarbear.com/live/ABHotUpdates/|ac2c27398b1d5d95a4b6b6e04fa94066",
+            107: "1.7808b26c4b1c200c",
+        })
+    p = _build_proto(BZ_CORE)
+    return _encrypt_aes(p), rand_ip
+
+
+def _extract_major_login(ml_resp):
+    if not ml_resp or len(ml_resp) <= 32:
+        return None
+    cands = [ml_resp[64:], ml_resp] if (len(ml_resp) > 64 and ml_resp[0] != 0x0A) else [ml_resp, ml_resp[64:]]
+    for cand in cands:
+        if not cand:
+            continue
+        rf = _extract_raw_fields(cand)
+        jb = rf.get(8)
+        if isinstance(jb, bytes) and len(jb) > 50:
+            ub = rf.get(10)
+            return {
+                "account_id": rf.get(1) if isinstance(rf.get(1), int) else None,
+                "jwt": jb.decode("utf-8", "ignore"),
+                "url": ub.decode("utf-8", "ignore") if isinstance(ub, bytes) else None,
+                "key": rf.get(22).hex() if isinstance(rf.get(22), bytes) else "",
+                "iv": rf.get(23).hex() if isinstance(rf.get(23), bytes) else "",
+                "time": rf.get(21) if isinstance(rf.get(21), int) else None,
+            }
+    return None
+
+
+def _activate_via_node_fast(uid: str, password: str, region: str) -> dict:
+    _, gw_ep = _resolve_node_endpoints()
+    params = {"uid": str(uid), "pass": str(password), "region": str(region).upper()}
+    try:
+        r = _get_session().get(gw_ep, params=params, timeout=(1.5, 3.0), verify=False)
+        if r.status_code == 200:
+            j = r.json()
+            if isinstance(j, dict):
+                d = j.get("data") if isinstance(j.get("data"), dict) else j
+                jwt_tok = d.get("token") or d.get("jwt") or d.get("jwt_token") or ""
+                surl = d.get("server_url") or d.get("url") or ""
+                acc_id = str(d.get("account_id") or d.get("game_uid") or "")
+                if jwt_tok or j.get("ok"):
+                    return {"ok": True, "jwt": jwt_tok, "url": surl, "account_id": acc_id}
+    except Exception:
+        pass
+    return {}
+
+
+def _direct_get_login_data(surl: str, mh: dict, token: str, enc_login: bytes, prox=None):
+    _, gw_ep = _resolve_node_endpoints()
+    ep_path = "/" + gw_ep.rsplit("/", 1)[-1]
+    gld_hdr = dict(mh)
+    gld_hdr["Authorization"] = f"Bearer {token}"
+    try:
+        gr = _get_session().post(f"{surl}{ep_path}", headers=gld_hdr, data=enc_login, timeout=(3.0, 6.0), proxies=prox, verify=False)
+        if gr.status_code == 200 and gr.content:
+            return gr.content
+    except Exception:
+        pass
+    return b""
+
+
+def _apply_auto_bio(jwt: str, surl: str, rel_ver: str, bio_text: str, prox=None) -> bool:
+    try:
+        host = surl.replace("https://", "").replace("http://", "").split("/")[0]
+        hdrs = {
+            "authorization": f"Bearer {jwt}",
+            "x-ga": "v1 1",
+            "x-ga-sv": str(int(time.time())),
+            "content-type": "application/x-www-form-urlencoded",
+            "accept-encoding": "deflate, gzip",
+            "releaseversion": str(rel_ver),
+            "user-agent": "UnityPlayer/2018.4.12f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)",
+            "accept": "*/*",
+            "x-unity-version": "2018.4.12f1",
+            "host": host,
+        }
+        payload = _encrypt_aes(_build_proto({2: 17, 8: bio_text, 9: 1}))
+        r = _get_session().post(f"{surl}/UpdateSocialBasicInfo", headers=hdrs, data=payload, timeout=(3.0, 6.0), proxies=prox, verify=False)
+        return r.status_code == 200
+    except Exception:
+        return False
+
+
+# ==================== MULTI-PROXY + DIRECT RACE OAUTH ====================
+def _oauth_step_attempt(api_base: str, reg: str, appv: str, proxy_url=None):
+    sess = _get_session()
+    prox = {"http": proxy_url, "https": proxy_url} if proxy_url else None
+    to = (2.2, 4.5) if proxy_url else (3.0, 6.0)
+
+    password = _gen_password()
+    ua = _random_ua(reg, appv)
+    dev_id = f"02-{uuid.uuid4()}"
+    host = api_base.replace("https://", "").replace("http://", "").split("/")[0]
+
+    reg_payload = '{"app_id":100067,"client_type":2,"password":"%s","source":2}' % password
+    rh = {
+        "Connection": "Keep-Alive",
+        "Accept": "application/json",
+        "Accept-Encoding": "gzip",
+        "Content-Type": "application/json; charset=utf-8",
+        "Host": host,
+        "User-Agent": ua,
+        "Cookie": _COOKIE_STR,
+        "Authorization": f"Signature {_sign(reg_payload)}",
+    }
+    r = sess.post(f"{api_base}/api/v2/oauth/guest:register", headers=rh, data=reg_payload, timeout=to, proxies=prox, verify=False)
+    if r.status_code != 200:
+        return None
+    j = r.json()
+    if j.get("code") != 0:
+        return None
+    uid = j["data"]["uid"]
+
+    tok_payload = (
+        '{"client_id":100067,"client_secret":"%s","client_type":2,'
+        '"device_id":"%s","password":"%s","response_type":"token","uid":%s}'
+    ) % (HKEY, dev_id, password, uid)
+    th = dict(rh)
+    th["Authorization"] = f"Signature {_sign(tok_payload)}"
+    r2 = sess.post(f"{api_base}/api/v2/oauth/guest/token:grant", headers=th, data=tok_payload, timeout=to, proxies=prox, verify=False)
+    if r2.status_code != 200:
+        return None
+    j2 = r2.json()
+    if j2.get("code") != 0:
+        return None
+
+    return {
+        "uid": uid,
+        "password": password,
+        "access_token": j2["data"]["access_token"],
+        "open_id": j2["data"]["open_id"],
+        "ua": ua,
+        "proxy_url": proxy_url,
+        "prox": prox,
+    }
+
+
+def _race_oauth_with_proxies(api_base: str, reg: str, appv: str):
+    swarm = _get_proxy_swarm(14)
+    candidates = [None] + swarm
+    win_event = threading.Event()
+    winner = {}
+
+    def _racer(p_url):
+        if win_event.is_set() or _STOP_GLOBAL.is_set():
+            return
+        try:
+            res = _oauth_step_attempt(api_base, reg, appv, proxy_url=p_url)
+            if res and not win_event.is_set():
+                win_event.set()
+                winner["data"] = res
+        except Exception:
+            pass
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(candidates)) as ex:
+        futs = [ex.submit(_racer, p) for p in candidates]
+        for _ in concurrent.futures.as_completed(futs):
+            if win_event.is_set():
+                break
+
+    res = winner.get("data")
+    if res and res.get("proxy_url"):
+        _save_elite_proxy(res["proxy_url"])
+    return res
+
+
+# ==================== ACCOUNT PIPELINE (engine core) ====================
+def create_one_fast(region="BD", custom_prefix=NICK_PREFIX, custom_bio="", vc=None):
+    reg = str(region or "BD").upper()
+    lang_reg = LANG_MAP.get(reg, "bn")
+    aliases = ALIASES.get(reg, [reg])
+    if vc:
+        rel_ver, remote_v, major_base, api_base, appv = vc
+    else:
+        rel_ver, remote_v, major_base, api_base, appv = _check_version(reg)
+    client_ver = remote_v or appv
+    session = _get_session()
+
+    try:
+        oauth = _race_oauth_with_proxies(api_base, reg, appv)
+        if not oauth:
+            return None
+
+        uid = oauth["uid"]
+        password = oauth["password"]
+        access_token = oauth["access_token"]
+        open_id = oauth["open_id"]
+        ua = oauth["ua"]
+        prox = oauth["prox"]
+        via_proxy = bool(oauth["proxy_url"])
+
+        name = _make_name(custom_prefix)
+
+        proto = _build_proto({
+            1: name, 2: access_token, 3: open_id, 5: 102000007, 6: 4, 7: 1, 13: 1,
+            14: _encode_f14(open_id), 15: lang_reg, 16: 1, 22: _FIELD_22,
+        })
+        enc_reg = _encrypt_aes(proto)
+        mh = {
+            "User-Agent": ua,
+            "Accept-Encoding": "deflate, gzip",
+            "X-GA-SV": str(int(time.time())),
+            "Authorization": f"Bearer {access_token}",
+            "X-GA": "v1 1",
+            "ReleaseVersion": str(rel_ver),
+            "Content-Type": "application/octet-stream",
+            "X-Unity-Version": UNITY_VER,
+        }
+        r = session.post(f"{major_base}/MajorRegister", headers=mh, data=enc_reg, timeout=(3.0, 6.0), verify=False)
+        if r.status_code != 200:
+            return None
+
+        enc_login, rand_ip = _build_major_login(open_id, access_token, region=reg, client_ver=client_ver)
+        r = session.post(f"{major_base}/MajorLogin", headers=mh, data=enc_login, timeout=(3.0, 6.0), verify=False)
+        if r.status_code != 200:
+            return None
+
+        parsed = _extract_major_login(r.content)
+        if parsed and parsed.get("jwt"):
+            token = parsed["jwt"]
+            surl = parsed.get("url")
+            acc_id = parsed.get("account_id")
+        else:
+            m = re.search(rb"eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+", r.content)
+            if not m:
+                return None
+            token = m.group(0).decode("utf-8", errors="ignore")
+            surl = None
+            acc_id = None
+
+        if not surl:
+            chosen = None
+            ch_hdr = dict(mh)
+            ch_hdr["Authorization"] = f"Bearer {token}"
+            for reg_try in aliases:
+                cr_enc = _encrypt_aes(_build_proto({1: reg_try}))
+                cr = session.post(f"{major_base}/ChooseRegion", headers=ch_hdr, data=cr_enc, timeout=(3.0, 6.0), verify=False)
+                if cr.status_code == 200:
+                    chosen = reg_try
+                    break
+            if not chosen:
+                return None
+            r2 = session.post(f"{major_base}/MajorLogin", headers=mh, data=enc_login, timeout=(3.0, 6.0), verify=False)
+            p2 = _extract_major_login(r2.content) if r2.status_code == 200 else None
+            if p2 and p2.get("url"):
+                token = p2.get("jwt") or token
+                surl = p2["url"]
+                acc_id = p2.get("account_id") or acc_id
+                parsed = p2
+            else:
+                return None
+
+        if not surl.startswith(("http://", "https://")):
+            surl = "https://" + surl
+        surl = surl.rstrip("/")
+
+        final_bio = custom_bio.strip() if custom_bio.strip() else random.choice(DEFAULT_BIO_LIST)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as p_ex:
+            f_node = p_ex.submit(_activate_via_node_fast, str(uid), password, reg)
+            f_gld = p_ex.submit(_direct_get_login_data, surl, mh, token, enc_login, None)
+            f_bio = p_ex.submit(_apply_auto_bio, token, surl, rel_ver, final_bio, None)
+
+            gld_raw = f_gld.result()
+            gw_info = f_node.result()
+            bio_added = f_bio.result()
+
+        activated = bool(gld_raw) or bool(gw_info.get("ok"))
+        if not activated:
+            return None
+
+        func_addrs, info_addrs = "", ""
+        if gld_raw:
+            for off in (0, 64, 48, 32, 80, 16, 128, 8):
+                if off >= len(gld_raw):
+                    continue
+                c = _decode_pb(gld_raw[off:])
+                if c and len(c) >= 3:
+                    acc_id = acc_id or c.get(1) or c.get(5)
+                    func_addrs = str(c.get(14) or "")
+                    info_addrs = str(c.get(32) or "")
+                    break
+
+        if not acc_id:
+            acc_id = gw_info.get("account_id") or uid
+
+        return {
+            "status": "GEN+ACTIVE",
+            "nickname": name,
+            "game_uid": str(acc_id),
+            "login_uid": str(uid),
+            "password": password,
+            "bio": final_bio,
+            "bio_added": bio_added,
+            "via_proxy": via_proxy,
+            "server": reg,
+            "activated": True,
+            "jwt_token": token,
+            "open_id": open_id,
+            "access_token": access_token,
+            "server_url": surl,
+            "account_ip": rand_ip,
+            "aes_ak": (parsed or {}).get("key", ""),
+            "iv_i": (parsed or {}).get("iv", ""),
+            "server_time": (parsed or {}).get("time") or int(time.time()),
+            "functional_addrs": func_addrs,
+            "informational_addrs": info_addrs,
+            "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        }
+    except Exception:
+        return None
+
+
+# ==================== WEB API LAYER (compat) ====================
+def _login_headers(access_token=None, jwt=None, gsv="1"):
+    h = {
+        "User-Agent": REG_UA,
+        "Accept": "*/*",
+        "Accept-Encoding": "deflate, gzip",
+        "Content-Type": "application/x-www-form-urlencoded",
+        "X-GA": "v1 1",
+        "X-GA-SV": str(gsv),
+        "ReleaseVersion": RELEASE_VERSION,
+        "X-Unity-Version": UNITY_VER,
+        "Connection": "Keep-Alive",
+    }
+    if jwt:
+        h["Authorization"] = f"Bearer {jwt}"
+    elif access_token:
+        h["Authorization"] = f"Bearer {access_token}"
+    else:
+        h["Authorization"] = "Bearer"
+    return h
+
+
+def _game_headers(jwt):
+    h = _login_headers(jwt=jwt)
+    h["Content-Type"] = "application/octet-stream"
+    return h
+
+
+def _scan_fields(raw):
+    best, best_score = {}, -1
+    for off in (0, 1, 2, 4, 8, 12, 16, 20, 24, 32, 48, 64, 96, 128):
         if off >= len(raw):
             continue
         try:
-            fields = _decode_pb_minimal(raw[off:])
+            f = _extract_raw_fields(raw[off:])
         except Exception:
             continue
-        if not fields:
+        if not f:
             continue
-        score = len(fields)
-        if 8 in fields:  score += 100
-        if 10 in fields: score += 50
+        score = len(f)
+        if 8 in f:
+            score += 100
+        if 10 in f:
+            score += 50
+        if 1 in f:
+            score += 20
         if score > best_score:
-            best = fields
-            best_score = score
+            best, best_score = f, score
     return best
+
+
+def _as_text(v):
+    if isinstance(v, (bytes, bytearray)):
+        return v.decode("utf-8", errors="ignore")
+    return v
+
+
+def _first(fields, key):
+    v = fields.get(key)
+    if isinstance(v, list):
+        return v[0] if v else None
+    return v
+
+
+def _hexish(v):
+    if isinstance(v, (bytes, bytearray)):
+        return v.hex()
+    return v if v is not None else ""
+
+
+def get_major_base(region, is_ghost=False):
+    base = _check_version("IND" if is_ghost else region)[2]
+    return base.replace("https://", "").replace("http://", "").rstrip("/")
+
+
+def make_login_headers(region, is_ghost=False):
+    base = get_major_base(region, is_ghost)
+    h = _login_headers()
+    h["Host"] = base
+    return h, base
+
+
+def choose_region_bind(region, jwt_token, base):
+    try:
+        code = "RU" if str(region).upper() == "CIS" else str(region or "BD").upper()
+        if not str(base).startswith("http"):
+            base = f"https://{base}"
+        r = _get_session().post(f"{base.rstrip('/')}/ChooseRegion",
+                                data=_encrypt_aes(_build_proto({1: code})),
+                                headers=_login_headers(jwt=jwt_token),
+                                timeout=(3.0, 6.0), verify=False)
+        return r.status_code == 200
+    except Exception:
+        return False
+
+
+def get_login_data(open_id, access_token, jwt_token, server_url,
+                   region="BD", account_ip=None):
+    if not server_url:
+        return None
+    base = str(server_url).strip().rstrip("/")
+    if not base.startswith("http"):
+        base = "https://" + base
+    try:
+        enc_login, _ = _build_major_login(open_id, access_token,
+                                          region=region, client_ver=CLIENT_VERSION)
+        mh = _login_headers(jwt=jwt_token)
+        raw = _direct_get_login_data(base, mh, jwt_token, enc_login)
+        if not raw:
+            return None
+        for off in (0, 64, 48, 32, 80, 16, 128, 8):
+            if off >= len(raw):
+                continue
+            c = _decode_pb(raw[off:])
+            if c and len(c) >= 3:
+                return {14: str(c.get(14) or ""), 32: str(c.get(32) or "")}
+    except Exception:
+        pass
+    return None
+
+
+def major_register(open_id, access_token, nickname, region, ip=None):
+    reg = str(region or "BD").upper()
+    rel_ver, _rv, major_base, _api, _appv = _check_version(reg)
+    nick = nickname.encode() if isinstance(nickname, str) else nickname
+    payload = _encrypt_aes(_build_proto({
+        1: nick, 2: access_token, 3: open_id, 5: 102000007, 6: 4, 7: 1, 13: 1,
+        14: _encode_f14(open_id), 15: LANG_MAP.get(reg, "bn"), 16: 1, 22: _FIELD_22,
+    }))
+    r = _get_session().post(f"{major_base}/MajorRegister", data=payload,
+                            headers=_login_headers(access_token=access_token,
+                                                   gsv=int(time.time())),
+                            timeout=(3.0, 6.0), verify=False)
+    if r.status_code != 200:
+        raise RuntimeError(f"MajorRegister HTTP {r.status_code}")
+    f = _scan_fields(r.content)
+    acc = _first(f, 3) or _first(f, 1)
+    if not acc:
+        raise RuntimeError("no account_id from MajorRegister")
+    return int(acc), major_base
+
+
+def major_login(open_id, access_token, region, account_ip=None):
+    reg = str(region or "BD").upper()
+    rel_ver, rv, major_base, _api, _appv = _check_version(reg)
+    enc_login, _ip = _build_major_login(open_id, access_token, region=reg, client_ver=rv)
+    r = _get_session().post(f"{major_base}/MajorLogin", data=enc_login,
+                            headers=_login_headers(gsv="1"),
+                            timeout=(3.0, 6.0), verify=False)
+    if r.status_code != 200:
+        raise RuntimeError(f"MajorLogin HTTP {r.status_code}")
+    f = _scan_fields(r.content)
+    jwt = _as_text(_first(f, 8)) or ""
+    if not jwt:
+        raise RuntimeError("no JWT from MajorLogin")
+    return {"jwt": jwt, "server_url": _as_text(_first(f, 10)) or "",
+            "fields": f, "host": major_base}
+
+
+def register_one(worker_id, region="BD", is_ghost=False, active_mode=True,
+                 account_ip=None, prefix=None):
+    reg = "IND" if str(region or "").upper() in ("IND", "IN") else "BD"
+    pfx = prefix if prefix is not None else CONFIG["nick_prefix"]
+    try:
+        vc = _check_version(reg)
+        res = create_one_fast(region=reg, custom_prefix=pfx, custom_bio="", vc=vc)
+        if not res:
+            return None
+        return {
+            "uid":                 res["login_uid"],
+            "password":            res["password"],
+            "name":                res["nickname"],
+            "nickname":            res["nickname"],
+            "account_id":          res["game_uid"],
+            "open_id":             res.get("open_id", ""),
+            "access_token":        res.get("access_token", ""),
+            "jwt_token":           res["jwt_token"],
+            "token":               res["jwt_token"],
+            "region":              "GHOST" if is_ghost else reg,
+            "server_url":          res.get("server_url", ""),
+            "account_ip":          res.get("account_ip", ""),
+            "functional_addrs":    res.get("functional_addrs", ""),
+            "informational_addrs": res.get("informational_addrs", ""),
+            "server_time":         res.get("server_time") or int(time.time()),
+            "aes_ak":              res.get("aes_ak", ""),
+            "iv_i":                res.get("iv_i", ""),
+            "level":               2 if active_mode and res.get("activated") else 1,
+            "exp":                 48 if active_mode and res.get("activated") else 0,
+            "likes":               0,
+            "status":              "registered",
+            "get_login":           "ok" if res.get("functional_addrs") else "skip",
+            "game_version":        _check_version(reg)[1],
+            "release_version":     _check_version(reg)[0],
+            "bio":                 res.get("bio", ""),
+            "bio_added":           res.get("bio_added", False),
+            "via_proxy":           res.get("via_proxy", False),
+            "created_at":          res.get("created_at", ""),
+            "thread_id":           worker_id,
+        }
+    except Exception:
+        return None
+
+
+class AccountGenerator:
+
+    @staticmethod
+    def generate_batch(count=4, region="BD", prefix=NICK_PREFIX,
+                       active_mode=True, callback=None):
+        CONFIG["nick_prefix"] = (prefix or NICK_PREFIX)[:8]
+        region_str = str(region or "BD").upper()
+        is_ghost = (region_str == "GHOST")
+        reg = "IND" if (region_str == "IND" or is_ghost) else "BD"
+
+        count = int(count)
+        t_start = time.time()
+
+        def _cb(msg):
+            if callback:
+                with _CALLBACK_LOCK:
+                    try:
+                        callback(msg)
+                    except Exception:
+                        pass
+
+        _start_proxy_harvester()
+        _warmup_node()
+        vc = _check_version(reg)
+        _cb(f"[GEN] {count} workers | {region_str} | {vc[0]}/{vc[1]} "
+            f"| prefix '{CONFIG['nick_prefix']}' | pool "
+            f"{len(_FAST_PROXIES) + len(_ELITE_PROXIES)}")
+
+        accounts = [None] * count
+
+        def _do_slot(idx):
+            return idx, register_one(idx + 1, reg, is_ghost=is_ghost,
+                                     active_mode=bool(active_mode),
+                                     prefix=CONFIG["nick_prefix"])
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, count)) as ex:
+            for fut in concurrent.futures.as_completed([ex.submit(_do_slot, i) for i in range(count)]):
+                try:
+                    idx, acc = fut.result()
+                except Exception:
+                    continue
+                if acc:
+                    accounts[idx] = acc
+                    _cb(f"[GEN] {idx+1}/{count} OK (UID {acc['uid']}, ID {acc['account_id']}, {acc['name']})")
+                else:
+                    _cb(f"[GEN] {idx+1}/{count} failed — queued for retry")
+
+        missing = [i for i, a in enumerate(accounts) if a is None]
+        rnd = 0
+        while missing and rnd < 3:
+            rnd += 1
+            _cb(f"[GEN] Retry {rnd}: {len(missing)} left")
+            time.sleep(0.4)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(missing)) as ex:
+                futs = {ex.submit(_do_slot, i): i for i in missing}
+                for fut in concurrent.futures.as_completed(futs):
+                    try:
+                        idx, acc = fut.result()
+                    except Exception:
+                        continue
+                    if acc:
+                        accounts[idx] = acc
+                        _cb(f"[GEN] {idx+1}/{count} OK (UID {acc['uid']}, ID {acc['account_id']}, {acc['name']})")
+            missing = [i for i, a in enumerate(accounts) if a is None]
+
+        final = [a for a in accounts if a]
+        _cb(f"[GEN] Done: {len(final)}/{count} in {time.time()-t_start:.1f}s")
+        return final
+
+
+def build_login_and_data_payloads(access_token, open_id, platform, version,
+                                  lang_code="en", region="BD",
+                                  client_ip=None, device_id=None):
+    gv = version if isinstance(version, str) and version else CLIENT_VERSION
+    major, _ip = _build_major_login(open_id, access_token, region=region, client_ver=gv)
+    return major, major
+
+
+# legacy aliases
+typedef_login = {}
+typedef_reg = {}
+typedef_newbie = {}
+_decode_pb_minimal = _decode_pb
+_extract_login_fields = _scan_fields
 
 
 def _extract_jwt_text(raw_text):
@@ -436,153 +1424,10 @@ def _extract_jwt_text(raw_text):
 
 
 def _extract_key_iv(fields):
-    for kf, vf in ((22, 23), (24, 25), (6, 7)):
-        k = fields.get(kf)
-        v = fields.get(vf)
-        if (isinstance(k, (bytes, bytearray)) and len(k) == 16
-                and isinstance(v, (bytes, bytearray)) and len(v) == 16):
-            return bytes(k), bytes(v)
+    k, v = _first(fields, 22), _first(fields, 23)
+    if isinstance(k, (bytes, bytearray)) and isinstance(v, (bytes, bytearray)):
+        return bytes(k), bytes(v)
     return AES_KEY, AES_IV
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-#  LOGIN META
-# ─────────────────────────────────────────────────────────────────────────────
-def _build_login_meta(open_id, access_token, region="BD",
-                      for_get_login=False, account_ip=None,
-                      game_version=None, app_version_code=None):
-    region_upper = (region or "BD").upper()
-    lang_code    = REGION_LANG.get(region_upper, "en")
-
-    if not account_ip:
-        account_ip = (FFI_DEFAULT_IP if region_upper == "BD"
-                      else random.choice(INDIAN_IPS))
-
-    gv  = game_version if game_version else GAME_VERSION
-    avc = app_version_code if app_version_code else APP_VERSION_CODE
-
-    meta = {
-        3:  datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S").encode(),
-        4:  b"free fire",
-        5:  1,
-        7:  gv.encode() if isinstance(gv, str) else gv,
-        8:  b"Android OS 15 / API-35 (AP3A.240617.008/T.R4T2.24e2a71-650ec)",
-        9:  b"Handheld",
-        10: b"airtel now cirkle",
-        11: b"WIFI",
-        12: 1666, 13: 750, 14: b"360",
-        15: b"ARM64 FP ASIMD AES | 2000 | 8",
-        16: 7723,
-        17: b"Mali-G52 MC2",
-        18: b"OpenGL ES 3.2 v1.r49p1-03bet0.19498e0ae1d5dac223383c39a2e58f04",
-        19: f"Google|{uuid.uuid4()}".encode(),
-        20: account_ip.encode(),
-        21: lang_code.encode(),
-        22: open_id.encode(),
-        23: b"8",
-        24: b"Handheld",
-        25: b"realme RMX3710",
-        26: region_upper.encode(),
-        29: access_token.encode(),
-        30: 1,
-        41: b"airtel now cirkle",
-        42: b"WIFI",
-        57: FFI_FIELD_57.encode(),
-        60: 225554, 61: 155321, 62: 733, 64: 155845,
-        65: 225554, 66: 155845, 67: 225554,
-        73: 2,
-        74: FFI_LIB_PATH.encode(),
-        76: 1,
-        77: (FFI_APK_HASH + "|" + FFI_BASE_PATH).encode(),
-        78: 3, 79: 2,
-        81: b"64",
-        83: avc.encode() if isinstance(avc, str) else avc,
-        85: 3,
-        86: b"OpenGLES2",
-        87: 8191, 88: 8,
-        92: 9754,
-        93: b"android",
-        94: FFI_FIELD_94.encode(),
-        95: 111207,
-        96: FFI_JSON_ETC2.encode(),
-        97: 1,
-        99: b"4",
-        100: b"4",
-        102: FFI_FIELD_102.encode(),
-        104: 52972, 105: 1,
-        106: FFI_HOTUPDATE.encode(),
-        "107": FFI_FIELD_107.encode(),
-    }
-
-    if for_get_login:
-        city, state = REGION_CITY.get(region_upper, (b"Dhaka", b"DHA"))
-        meta[85] = 1
-        meta[90] = city
-        meta[91] = state
-        meta[99] = b"0"
-
-    return meta
-
-
-def _build_get_login_headers(jwt_token, base):
-    return {
-        'User-Agent': 'UnityPlayer/2018.4.12f1',
-        'Content-Type': 'application/x-www-form-urlencoded',
-        'Authorization': f'Bearer {jwt_token}',
-        'ReleaseVersion': RELEASE_VER,
-        'X-GA': 'v1 1',
-        'X-GA-SV': str(int(time.time())),
-        'X-Unity-Version': '2018.4.12f1',
-    }
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-#  REGION BIND & GET LOGIN DATA
-# ─────────────────────────────────────────────────────────────────────────────
-def choose_region_bind(region, jwt_token, base):
-    try:
-        region_upper = (region or "IND").upper()
-        region_code = "RU" if region_upper == "CIS" else region_upper
-        payload_bytes = bytes([0x0A, len(region_code)]) + region_code.encode()
-        encrypted_data = enc_aes(payload_bytes)
-        headers = _build_get_login_headers(jwt_token, base)
-        session = get_session()
-        r = session.post(
-            f"https://{base}/ChooseRegion",
-            data=encrypted_data, headers=headers,
-            verify=False, timeout=HTTP_TIMEOUT,
-        )
-        return r.status_code == 200
-    except Exception:
-        return False
-
-
-def get_login_data(open_id, access_token, jwt_token, server_url,
-                   region="BD", account_ip=None):
-    if not server_url:
-        return None
-    try:
-        base_url = server_url.strip().rstrip("/")
-        if not base_url.startswith("http"):
-            base_url = f"https://{base_url}"
-        url = base_url + "/GetLoginData"
-        meta = _build_login_meta(open_id, access_token, region,
-                                 for_get_login=True, account_ip=account_ip)
-        if blackboxprotobuf is None:
-            return None
-        payload = enc_aes(blackboxprotobuf.encode_message(meta, typedef_login))
-        headers = _build_get_login_headers(jwt_token, base_url)
-        r = get_session().post(url, data=payload, headers=headers,
-                               verify=False, timeout=HTTP_TIMEOUT)
-        if r.status_code != 200:
-            return None
-        try:
-            decoded, _ = blackboxprotobuf.decode_message(r.content)
-            return decoded if isinstance(decoded, dict) else None
-        except Exception:
-            return None
-    except Exception:
-        return None
 
 
 def _gd(decoded, key, default=None):
@@ -597,326 +1442,211 @@ def _gd(decoded, key, default=None):
     return default
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-#  REGISTRATION FLOW — single account
-# ─────────────────────────────────────────────────────────────────────────────
-def register_one(worker_id, region="BD", is_ghost=False, active_mode=True,
-                 account_ip=None):
-    if blackboxprotobuf is None:
-        return None
+# ==================== DIAGNOSTIC ====================
+def diagnose(region="BD"):
+    reg = "IND" if str(region).upper() in ("IND", "IN") else "BD"
+    print(f"=== DIAG ({reg}) ===")
+    vc = _check_version(reg)
+    print(f"[0] ver.php -> release={vc[0]} remote={vc[1]} host={vc[2]} api={vc[3]}")
+    try:
+        _, gw = _resolve_node_endpoints()
+        print(f"[0b] node gateway -> {gw}")
+    except Exception as e:
+        print(f"[0b] node gateway FAIL {e}")
 
-    session = get_session()
+    t = time.time()
+    oauth = _race_oauth_with_proxies(vc[3], reg, vc[4])
+    if not oauth:
+        print("[!] oauth (guest+grant) FAIL on direct AND all proxies"); return
+    print(f"[1] oauth             OK uid={oauth['uid']} via "
+          f"{'proxy' if oauth['proxy_url'] else 'direct'} ({time.time()-t:.2f}s)")
 
-    hdr, base = make_login_headers(region, is_ghost)
-    url_login    = f"https://{base}/MajorLogin"
-    url_register = f"https://{base}/MajorRegister"
-    url_newbie   = f"https://{base}/ChooseNewbieChoice"
+    t = time.time()
+    try:
+        nick = _make_name()
+        acc, host = major_register(oauth["open_id"], oauth["access_token"], nick, reg)
+        print(f"[2] MajorRegister     OK acc={acc} nick={nick} host={host} ({time.time()-t:.2f}s)")
+    except Exception as e:
+        print(f"[!] MajorRegister     FAIL {type(e).__name__}: {e}"); return
 
-    region_upper = (region or "BD").upper()
-    lang_code    = REGION_LANG.get(region_upper, "en")
-    is_br_or_ghost = is_ghost or region_upper == "BR"
+    t = time.time()
+    try:
+        lg = major_login(oauth["open_id"], oauth["access_token"], reg)
+        print(f"[3] MajorLogin        OK srv={lg['server_url'] or '(none)'} ({time.time()-t:.2f}s)")
+    except Exception as e:
+        print(f"[!] MajorLogin        FAIL {type(e).__name__}: {e}"); return
 
-    if not account_ip:
-        account_ip = (random.choice(BD_IPS) if region_upper == "BD"
-                      else random.choice(INDIAN_IPS))
+    t = time.time()
+    gw_info = _activate_via_node_fast(oauth["uid"], oauth["password"], reg)
+    gld = get_login_data(oauth["open_id"], oauth["access_token"], lg["jwt"],
+                         lg["server_url"], reg)
+    print(f"[4] activate          node={'OK' if gw_info.get('ok') else 'EMPTY'} "
+          f"gld={'OK' if gld else 'EMPTY'} ({time.time()-t:.2f}s)")
+    print("=== CHAIN COMPLETE ===")
 
-    for attempt in range(1, MAX_RETRIES + 1):
+
+# ==================== SAVE HELPERS ====================
+def _is_rare_account(acc: dict) -> bool:
+    gid = str(acc.get("game_uid", ""))
+    luid = str(acc.get("login_uid", ""))
+    nick = str(acc.get("nickname", ""))
+    for id_val in (gid, luid):
+        if re.search(r"(\d)\1\1", id_val):
+            return True
+        if any(seq in id_val for seq in ("1234", "2345", "3456", "4567", "5678", "6789", "0000", "777", "999")):
+            return True
+    if any(g in nick for g in ("么", "ツ", "乂", "乡", "★", "✦")):
+        return True
+    return False
+
+
+def _append_json_file(filepath: str, entry: dict):
+    data = []
+    if os.path.exists(filepath):
         try:
-            password = gen_password()
-            reg_body = json.dumps(
-                {"app_id": APP_ID, "client_type": 2, "password": password, "source": 2},
-                separators=(",", ":")
-            )
-            reg_sig = hmac.new(MAIN_KEY, reg_body.encode(), hashlib.sha256).hexdigest()
-
-            r = session.post(URL_GUEST_REGISTER,
-                             headers={**HEADERS_MSDK, "Authorization": "Signature " + reg_sig},
-                             data=reg_body, verify=False,
-                             timeout=HTTP_TIMEOUT)
-
-            if r.status_code == 429:
-                time.sleep(PROXY_COOLDOWN_429); continue
-            if r.status_code == 503:
-                time.sleep(PROXY_COOLDOWN_503); continue
-            if r.status_code != 200:
-                raise Exception(f"reg HTTP {r.status_code}")
-
-            uid = r.json()["data"]["uid"]
-
-            dev_id = f"02-{uuid.uuid4()}"
-            grant_body = {
-                "client_id": APP_ID, "client_secret": CLIENT_SECRET,
-                "client_type": 2, "device_id": dev_id, "password": password,
-                "response_type": "token", "uid": int(uid),
-            }
-            r2 = session.post(URL_TOKEN_GRANT, headers=HEADERS_MSDK,
-                              json=grant_body, verify=False,
-                              timeout=HTTP_TIMEOUT)
-            if r2.status_code != 200:
-                raise Exception(f"grant HTTP {r2.status_code}")
-            gd = r2.json()["data"]
-            access_token = gd["access_token"]
-            open_id      = gd["open_id"]
-
-            nick = gen_nickname()
-            reg_msg = {
-                '1': nick, '2': access_token.encode(), '3': open_id.encode(),
-                '5': 102000007, '6': 4, '7': 1, '13': 1,
-                '14': encode_f14(open_id), '15': lang_code.encode(),
-                '16': 2, '20': GAME_VERSION.encode(), '21': 1, '22': FIELD_22,
-            }
-            rr = session.post(url_register, headers=hdr,
-                              data=enc_aes(blackboxprotobuf.encode_message(reg_msg, typedef_reg)),
-                              verify=False, timeout=HTTP_TIMEOUT)
-            if rr.status_code != 200:
-                raise Exception(f"majorreg HTTP {rr.status_code}")
-
-            res, _ = blackboxprotobuf.decode_message(rr.content)
-            account_id = None
-            if isinstance(res, dict):
-                account_id = res.get('3') or res.get(b'3') or res.get(3)
-            if not account_id:
-                raise Exception("no account_id from MajorRegister")
-
-            jwt_token  = ""
-            server_url = ""
-            login_fields = {}
-            for _ in range(3):
-                login_meta = _build_login_meta(open_id, access_token, region,
-                                               account_ip=account_ip)
-                login_enc = enc_aes(blackboxprotobuf.encode_message(login_meta, typedef_login))
-                r_login = session.post(url_login, headers=hdr, data=login_enc,
-                                       verify=False, timeout=HTTP_TIMEOUT)
-                if r_login.status_code == 200:
-                    lf = _extract_login_fields(r_login.content)
-                    jwt_token  = lf.get(8) or _extract_jwt_text(r_login.text) or ""
-                    server_url = lf.get(10) or ""
-                    if isinstance(jwt_token, (bytes, bytearray)):
-                        jwt_token = jwt_token.decode('utf-8', errors='ignore')
-                    if isinstance(server_url, (bytes, bytearray)):
-                        server_url = server_url.decode('utf-8', errors='ignore')
-                    login_fields = lf
-                    if jwt_token:
-                        break
-                time.sleep(LOGIN_RETRY_WAIT)
-
-            if not jwt_token:
-                raise Exception("no JWT from MajorLogin")
-
-            if not server_url and not is_br_or_ghost:
-                bound = choose_region_bind(region, jwt_token, base)
-                if not bound:
-                    raise Exception("ChooseRegion API failed")
-                time.sleep(REGION_RETRY_WAIT)
-                for _ in range(3):
-                    login_meta = _build_login_meta(open_id, access_token, region,
-                                                   account_ip=account_ip)
-                    login_enc = enc_aes(blackboxprotobuf.encode_message(login_meta, typedef_login))
-                    r_login2 = session.post(url_login, headers=hdr, data=login_enc,
-                                            verify=False, timeout=HTTP_TIMEOUT)
-                    if r_login2.status_code == 200:
-                        lf2 = _extract_login_fields(r_login2.content)
-                        jwt_token2  = lf2.get(8) or _extract_jwt_text(r_login2.text) or ""
-                        server_url2 = lf2.get(10) or ""
-                        if isinstance(jwt_token2, (bytes, bytearray)):
-                            jwt_token2 = jwt_token2.decode('utf-8', errors='ignore')
-                        if isinstance(server_url2, (bytes, bytearray)):
-                            server_url2 = server_url2.decode('utf-8', errors='ignore')
-                        if server_url2:
-                            jwt_token  = jwt_token2 or jwt_token
-                            server_url = server_url2
-                            login_fields = lf2
-                            break
-                    time.sleep(LOGIN_RETRY_WAIT)
-
-            if not is_br_or_ghost and not server_url:
-                raise Exception("region bind failed (server_url missing)")
-
-            aes_ak, iv_i = _extract_key_iv(login_fields)
-            server_time = int(login_fields.get(21) or time.time())
-
-            func_addrs = ""
-            info_addrs = ""
-            gl_ok = False
-            if active_mode and server_url:
-                gl_res = get_login_data(open_id, access_token, jwt_token,
-                                        server_url, region, account_ip)
-                if gl_res is not None:
-                    gl_ok = True
-                    func_addrs = _gd(gl_res, 14) or ""
-                    info_addrs = _gd(gl_res, 32) or ""
-                    if isinstance(func_addrs, (bytes, bytearray)):
-                        func_addrs = func_addrs.decode('utf-8', errors='ignore')
-                    if isinstance(info_addrs, (bytes, bytearray)):
-                        info_addrs = info_addrs.decode('utf-8', errors='ignore')
-
-            # fire-and-forget — do not block return
-            try:
-                threading.Thread(
-                    target=lambda: get_session().post(
-                        url_newbie, headers=hdr,
-                        data=enc_aes(blackboxprotobuf.encode_message(
-                            {'1': int(account_id), '2': 2, '3': 3}, typedef_newbie)),
-                        verify=False, timeout=HTTP_TIMEOUT
-                    ),
-                    daemon=True
-                ).start()
-            except Exception:
-                pass
-
-            nick_str = nick.decode('utf-8', errors='ignore')
-            acc = {
-                "uid":                 str(uid),
-                "password":            str(password),
-                "name":                nick_str,
-                "nickname":            nick_str,
-                "account_id":          str(account_id),
-                "open_id":             open_id,
-                "access_token":        access_token,
-                "jwt_token":           jwt_token,
-                "token":               jwt_token,
-                "region":              "GHOST" if is_ghost else region,
-                "server_url":          server_url,
-                "account_ip":          account_ip,
-                "functional_addrs":    func_addrs,
-                "informational_addrs": info_addrs,
-                "server_time":         server_time,
-                "aes_ak":              aes_ak.hex() if isinstance(aes_ak, (bytes, bytearray)) else aes_ak,
-                "iv_i":                iv_i.hex() if isinstance(iv_i, (bytes, bytearray)) else iv_i,
-                "level":               2 if active_mode and gl_ok else 1,
-                "exp":                 48 if active_mode and gl_ok else 0,
-                "likes":               0,
-                "status":              "registered",
-                "get_login":           "ok" if gl_ok else "skip",
-                "game_version":        GAME_VERSION,
-                "thread_id":           worker_id,
-            }
-            return acc
-
-        except requests.exceptions.Timeout:
-            time.sleep(FAIL_WAIT)
+            with open(filepath, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, list):
+                data = []
         except Exception:
-            time.sleep(FAIL_WAIT)
+            data = []
+    data.append(entry)
+    with open(filepath, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
 
-    return None
+
+def save_account(acc: dict, region: str):
+    out_dir = _ensure_output_dir()
+    reg_low = str(region or "bd").strip().lower()
+
+    gen_active_txt = os.path.join(out_dir, f"gen_active_{reg_low}.txt")
+    gen_active_json = os.path.join(out_dir, f"gen_active_{reg_low}.json")
+    uid_pass_txt = os.path.join(out_dir, "account_uid_pass.txt")
+    rare_json = os.path.join(out_dir, "account_rare.json")
+
+    with _SAVE_LOCK:
+        _append_json_file(gen_active_json, acc)
+        with open(gen_active_txt, "a", encoding="utf-8") as f:
+            f.write(
+                f"[{acc['status']}] Name: {acc['nickname']} | GameUID: {acc['game_uid']} | "
+                f"UID: {acc['login_uid']} | Pass: {acc['password']} | "
+                f"Bio: {acc['bio']} | Server: {acc['server']}\n"
+            )
+        with open(uid_pass_txt, "a", encoding="utf-8") as f:
+            f.write(f"{acc['login_uid']}:{acc['password']}\n")
+        if _is_rare_account(acc):
+            _append_json_file(rare_json, acc)
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-#  PUBLIC API — AccountGenerator (PARALLEL)
-# ─────────────────────────────────────────────────────────────────────────────
-class AccountGenerator:
-    """
-    Ultra-fast parallel generator.
-    All `count` accounts are generated simultaneously via ThreadPoolExecutor.
-    Failed slots auto-retry until all `count` succeed (or give up after retries).
-    """
+# ==================== INTERACTIVE RUNNER ====================
+def main():
+    print_banner()
+    _ensure_output_dir()
+    _warmup_node()
+    _start_proxy_harvester()
 
-    @staticmethod
-    def generate_batch(count=4, region="BD", prefix="TOM_TxP_",
-                       active_mode=True, callback=None):
-        CONFIG["nick_prefix"] = (prefix or "TOM_TxP_")[:8]
-        region_str = str(region or "BD").upper()
-        is_ghost = (region_str == "GHOST")
-        if is_ghost:
-            region_str = "BR"
+    reg_in = _ask_styled("STEP 01", "Select Server Region", "(BD / IND) [Default: BD]", "BD").upper()
+    region = "IND" if reg_in == "IND" else "BD"
+    reg_low = region.lower()
+    print()
 
-        count = int(count)
-        t_start = time.time()
+    name_in = _ask_styled("STEP 02", "Account Name Prefix", f"[Default: {NICK_PREFIX}]", NICK_PREFIX)
+    custom_name = name_in if name_in.strip() else NICK_PREFIX
+    print()
 
-        def _cb(msg):
-            if callback:
-                with CALLBACK_LOCK:
-                    try:
-                        callback(msg)
-                    except Exception:
-                        pass
+    bio_in = _ask_styled("STEP 03", "Auto Account Bio", "(Enter = Auto NAYEM Bio)", "")
+    custom_bio = bio_in.strip()
+    print()
 
-        _cb(f"[GEN] Launching {count} parallel workers (region: {region_str})...")
+    cnt_in = _ask_styled("STEP 04", "Koi Ta Account? (Count)", "(0 = Infinity) [Default: 1]", "1")
+    count = int(cnt_in) if cnt_in.isdigit() else 1
+    infinity_mode = (count == 0)
 
-        # Pre-warm TLS
-        prewarm_session()
+    t_start = time.monotonic()
+    vc = _check_version(region)
+    pool_sz = len(_FAST_PROXIES) + len(_ELITE_PROXIES)
 
-        # Unique IPs per worker
-        ips = pick_unique_ips(region_str, count)
+    bio_preview = re.sub(r"\[[^\]]*\]", "", custom_bio).strip() if custom_bio else "Auto Stylish NAYEM Bio"
+    ready_box = _draw_box(
+        title="HYPER MULTI-PROXY ENGINE",
+        rows=[
+            f"{C.BGRN}✔ Swarm Pool:{C.R} {C.BWHT}{pool_sz}+ Live Proxies + Direct Race{C.R}",
+            f"{C.CYN}▸ Name:{C.R} {C.BYEL}{custom_name}{C.R}  {C.D}│{C.R}  {C.CYN}Region:{C.R} {C.BYEL}{region}{C.R}  {C.D}│{C.R}  {C.CYN}Target:{C.R} {C.BWHT}{'∞' if infinity_mode else count}{C.R}",
+            f"{C.MAG}▸ Auto Bio:{C.R} {C.WHT}{bio_preview}{C.R}",
+        ],
+        border_color=C.BGRN,
+        badge="JUNU",
+    )
+    print(f"\n{ready_box}", flush=True)
 
-        accounts = [None] * count
+    created = 0
+    done_lock = threading.Lock()
+    target_stop = threading.Event()
 
-        def _do_slot(idx):
-            acc = register_one(idx + 1, region_str,
-                               is_ghost=is_ghost,
-                               active_mode=bool(active_mode),
-                               account_ip=ips[idx])
-            return idx, acc
+    def _worker():
+        nonlocal created
+        while not _STOP_GLOBAL.is_set() and not target_stop.is_set():
+            t0 = time.monotonic()
+            res = create_one_fast(region=region, custom_prefix=custom_name, custom_bio=custom_bio, vc=vc)
+            if isinstance(res, dict):
+                with done_lock:
+                    if not infinity_mode and created >= count:
+                        target_stop.set()
+                        return
+                    created += 1
+                    cur_idx = created
+                    if not infinity_mode and created >= count:
+                        target_stop.set()
+                save_account(res, region)
+                dt = time.monotonic() - t0
+                is_rare = _is_rare_account(res)
+                print_account_card(cur_idx, "∞" if infinity_mode else count, res, dt, is_rare)
+            else:
+                time.sleep(0.05)
 
-        # First wave — full parallel
-        with ThreadPoolExecutor(max_workers=max(1, count)) as ex:
-            futures = [ex.submit(_do_slot, i) for i in range(count)]
-            for fut in as_completed(futures):
+    workers = 16 if infinity_mode else min(16, count)
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+            futs = [ex.submit(_worker) for _ in range(workers)]
+            for f in concurrent.futures.as_completed(futs):
                 try:
-                    idx, acc = fut.result()
+                    f.result()
                 except Exception:
-                    continue
-                if acc:
-                    accounts[idx] = acc
-                    _cb(f"[GEN] Account {idx+1}/{count} generated "
-                        f"(UID: {acc['uid']}, ID: {acc['account_id']})")
-                else:
-                    _cb(f"[GEN] Account {idx+1}/{count} failed — will retry")
+                    pass
+    except KeyboardInterrupt:
+        _STOP_GLOBAL.set()
+        target_stop.set()
+        with _PRINT_LOCK:
+            print(f"\n  {C.BYEL}[!] Stopped by user.{C.R}")
 
-        # Retry wave — anything that's still None
-        missing = [i for i, a in enumerate(accounts) if a is None]
-        retry_round = 0
-        while missing and retry_round < 3:
-            retry_round += 1
-            _cb(f"[GEN] Retry round {retry_round}: {len(missing)} account(s) left...")
-            time.sleep(0.4)
-            with ThreadPoolExecutor(max_workers=len(missing)) as ex:
-                futures = {ex.submit(_do_slot, i): i for i in missing}
-                for fut in as_completed(futures):
-                    try:
-                        idx, acc = fut.result()
-                    except Exception:
-                        continue
-                    if acc:
-                        accounts[idx] = acc
-                        _cb(f"[GEN] Account {idx+1}/{count} generated "
-                            f"(UID: {acc['uid']}, ID: {acc['account_id']})")
-            missing = [i for i, a in enumerate(accounts) if a is None]
-
-        # Compact — drop None slots
-        final_accounts = [a for a in accounts if a is not None]
-        elapsed = time.time() - t_start
-
-        _cb(f"[GEN] Batch complete: {len(final_accounts)}/{count} generated "
-            f"in {elapsed:.1f}s")
-
-        return final_accounts
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-#  PUBLIC API — build_login_and_data_payloads
-# ─────────────────────────────────────────────────────────────────────────────
-def build_login_and_data_payloads(access_token, open_id, platform, version,
-                                  lang_code="en", region="BD",
-                                  client_ip=None, device_id=None):
-    if blackboxprotobuf is None:
-        return b"", b""
-
-    version_str = version if isinstance(version, str) else GAME_VERSION
-
-    major_meta = _build_login_meta(
-        open_id, access_token, region,
-        for_get_login=False,
-        account_ip=client_ip,
-        game_version=version_str,
+    total_sec = time.monotonic() - t_start
+    target_lbl = "∞" if infinity_mode else str(count)
+    summary_box = _draw_box(
+        title="GEN+ACTIVE COMPLETE",
+        rows=[
+            f"{C.BGRN}✔ Saved (GEN+ACTIVE):{C.R} {C.BWHT}{created}/{target_lbl} ID(s){C.R}  {C.D}│{C.R}  {C.CYN}Time:{C.R} {C.BYEL}{total_sec:.2f}s{C.R}",
+            "---",
+            f"{C.YEL}Saved Folder:{C.R} {C.BWHT}{OUTPUT_FOLDER}/{C.R}",
+            f"  {C.MINT}•{C.R} {C.WHT}gen_active_{reg_low}.txt{C.R}  {C.D}&{C.R}  {C.WHT}gen_active_{reg_low}.json{C.R}",
+            f"  {C.MINT}•{C.R} {C.WHT}account_uid_pass.txt{C.R} {C.D}(Full unmasked uid:pass){C.R}",
+            f"  {C.MINT}•{C.R} {C.WHT}account_rare.json{C.R}",
+        ],
+        border_color=C.BGRN,
+        badge="DONE",
     )
-    login_meta = _build_login_meta(
-        open_id, access_token, region,
-        for_get_login=True,
-        account_ip=client_ip,
-        game_version=version_str,
-    )
+    print(f"\n{summary_box}\n", flush=True)
 
-    major_payload = enc_aes(blackboxprotobuf.encode_message(major_meta, typedef_login))
-    login_payload = enc_aes(blackboxprotobuf.encode_message(login_meta, typedef_login))
-    return major_payload, login_payload
+
+if __name__ == "__main__":
+    cmd = (sys.argv[1] if len(sys.argv) > 1 else "").lower()
+    if cmd == "diag":
+        diagnose(sys.argv[2] if len(sys.argv) > 2 else "BD")
+    elif cmd == "gen":
+        n = int(sys.argv[2]) if len(sys.argv) > 2 else 1
+        reg = sys.argv[3] if len(sys.argv) > 3 else "BD"
+        pfx = sys.argv[4] if len(sys.argv) > 4 else NICK_PREFIX
+        out = AccountGenerator.generate_batch(count=n, region=reg, prefix=pfx,
+                                              callback=lambda m: print(m))
+        print(json.dumps(out, indent=2, ensure_ascii=False))
+    else:
+        main()
