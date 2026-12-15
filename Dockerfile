@@ -1,11 +1,24 @@
-FROM python:3.11
+FROM python:3.11-slim
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PORT=8080
 
 WORKDIR /app
 
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends build-essential libffi-dev curl \
+ && rm -rf /var/lib/apt/lists/*
+
+COPY requirements.txt .
+RUN python -m pip install --upgrade pip setuptools wheel \
+ && python -m pip install -r requirements.txt
+
 COPY . .
 
-RUN pip install --upgrade pip &&     pip install --no-cache-dir         aiohttp==3.9.5         httpx==0.27.0         requests==2.31.0         pycryptodome==3.20.0         protobuf==4.25.3         colorama==0.4.6         google-play-scraper==1.2.4         urllib3==2.2.1         protobuf-decoder==0.3.0
+# build-time gate: engine + imports bhanga thakle ekhanei fail
+RUN python preflight.py
 
-ENV PORT=8080
-
+EXPOSE 8080
 CMD ["python", "app.py"]
