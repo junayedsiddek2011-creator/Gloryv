@@ -1,16 +1,12 @@
 # -*- coding: utf-8 -*-
 # ==============================================================================
-#  JUNU GEN — NAYEM ENGINE EDITION (web-compatible drop-in)
-#  Engine: proxy-race OAuth + node activation + auto bio  (unchanged NAYEM core)
-#  Web contract (IDENTICAL to previous build):
+#  JUNU GEN — NAYEM ENGINE EDITION  (Gloryv web-compatible)
+#  Web contract used by app.py:
 #      AccountGenerator.generate_batch(count, region, prefix, active_mode, callback)
 #      build_login_and_data_payloads(access_token, open_id, platform, version,
-#                                   lang_code, region, client_ip, device_id)
-#      register_one / get_login_data / choose_region_bind / major_register /
-#      major_login / get_session / get_major_base / make_login_headers
-#      typedef_* / FIELD_22 / _gd / _extract_*
-#  Nickname default: junu¹²³⁴   (prefix= override works, frames optional)
-#  CLI: python gen.py diag BD | python gen.py gen 5 BD [prefix] | python gen.py
+#                                    lang_code, region, client_ip, device_id)
+#        -> (major_login_payload, get_login_data_payload)   [distinct payloads]
+#  Nickname default: junu¹²³⁴
 # ==============================================================================
 
 import collections
@@ -32,7 +28,6 @@ import uuid
 import warnings
 import zlib
 from datetime import datetime
-from urllib.parse import urlencode
 
 import requests
 import urllib3
@@ -676,7 +671,7 @@ def _make_name(custom_prefix: str = NICK_PREFIX, use_frames: bool = None) -> str
     allowed = set(string.ascii_letters + string.digits + "_-" + SUPER_ALL)
     clean = "".join(ch for ch in str(custom_prefix or "").strip() if ch in allowed)
     stem = clean[:8] if clean else NICK_PREFIX
-    room = 12 - len(stem) - 1  # reserve 1 for frame
+    room = 12 - len(stem) - 1
     digits = max(1, min(4, room))
     seq = "".join(random.choice(string.digits) for _ in range(digits))
     body = stem + "".join(_SUP_MAP[d] for d in seq)
@@ -1228,10 +1223,14 @@ def get_login_data(open_id, access_token, jwt_token, server_url,
     if not base.startswith("http"):
         base = "https://" + base
     try:
-        enc_login, _ = _build_major_login(open_id, access_token,
-                                          region=region, client_ver=CLIENT_VERSION)
+        gld = _encrypt_aes(_build_proto({1: LANG_MAP.get(str(region).upper(), "en").encode(),
+                                        2: 4, 3: 1}))
         mh = _login_headers(jwt=jwt_token)
-        raw = _direct_get_login_data(base, mh, jwt_token, enc_login)
+        raw = _direct_get_login_data(base, mh, jwt_token, gld)
+        if not raw:
+            enc_login, _ = _build_major_login(open_id, access_token,
+                                              region=region, client_ver=CLIENT_VERSION)
+            raw = _direct_get_login_data(base, mh, jwt_token, enc_login)
         if not raw:
             return None
         for off in (0, 64, 48, 32, 80, 16, 128, 8):
@@ -1268,7 +1267,7 @@ def major_register(open_id, access_token, nickname, region, ip=None):
 
 def major_login(open_id, access_token, region, account_ip=None):
     reg = str(region or "BD").upper()
-    rel_ver, rv, major_base, _api, _appv = _check_version(reg)
+    _rel, rv, major_base, _api, _appv = _check_version(reg)
     enc_login, _ip = _build_major_login(open_id, access_token, region=reg, client_ver=rv)
     r = _get_session().post(f"{major_base}/MajorLogin", data=enc_login,
                             headers=_login_headers(gsv="1"),
@@ -1400,9 +1399,15 @@ class AccountGenerator:
 def build_login_and_data_payloads(access_token, open_id, platform, version,
                                   lang_code="en", region="BD",
                                   client_ip=None, device_id=None):
+    """(major_login_payload, get_login_data_payload) — app.py needs them distinct."""
     gv = version if isinstance(version, str) and version else CLIENT_VERSION
     major, _ip = _build_major_login(open_id, access_token, region=region, client_ver=gv)
-    return major, major
+    login = _encrypt_aes(_build_proto({
+        1: str(lang_code or "en").encode(),
+        2: int(platform or 4),
+        3: 1,
+    }))
+    return major, login
 
 
 # legacy aliases
